@@ -15,7 +15,7 @@ The hooks are pluggable: each memory backend is a *provider*, so adding a new
 store (Postgres pgvector, Weaviate, sqlite-vec, …) is one file under
 `claude_hooks/providers/`, no changes elsewhere.
 
-> Status: **v2.1.0** — ~9.1k tests pass (run `pytest --collect-only -q | tail -1`
+> Status: **v2.2.0** — ~9.1k tests pass (run `pytest --collect-only -q | tail -1`
 > for the current count). Installer is functional and idempotent. v0.5+ ships
 > a transparent `api.anthropic.com` proxy with SQLite rollups, a read-only
 > dashboard (port 38081), and the in-stream `stop_phrase_guard` behavior canary.
@@ -463,6 +463,15 @@ store (Postgres pgvector, Weaviate, sqlite-vec, …) is one file under
 > continuous GPU embedding and Opus enrichment. See
 > [`docs/llamafile-integration.md`](docs/llamafile-integration.md) and
 > [`CHANGELOG.md`](CHANGELOG.md).
+> v2.2.0 loosens the resource queue without losing its order. Backfill:
+> a claim queued only behind another waiter is granted when its TTL ends
+> before that waiter could start (strict FIFO had a 2-minute shared build
+> wait hours behind a quiet claim that was itself waiting), and the
+> waiting line names the TTL that gets in. `--jump` (MCP `jump: true`,
+> TTL required, operator-authorized only) goes ahead of the queue and
+> postpones it; every postponed claim's background waiter prints
+> `POSTPONED` and exits 4, booking kept. See
+> [`docs/resources.md`](docs/resources.md).
 
 ---
 

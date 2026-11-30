@@ -16,6 +16,8 @@ release with the auto-generated source archive
 
 ## [Unreleased]
 
+## [2.2.0] — 2026-11-30
+
 ### Changed
 - **Resource claims backfill.** A claim queued only behind another
   waiter is granted when it will be gone before that waiter could start
@@ -10469,7 +10471,8 @@ prior tag. From any unreleased checkout, just `git pull` on `main`
 once `v1.0.0` is published. The on-disk config schema
 (`config/claude-hooks.json` version 2) is unchanged from late-v0.7.
 
-[Unreleased]: https://github.com/mann1x/claude-hooks/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/mann1x/claude-hooks/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/mann1x/claude-hooks/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/mann1x/claude-hooks/compare/v2.0.2...v2.1.0
 [2.0.2]: https://github.com/mann1x/claude-hooks/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/mann1x/claude-hooks/compare/v2.0.0...v2.0.1
