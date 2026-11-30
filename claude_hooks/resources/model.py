@@ -33,6 +33,31 @@ is granted only when it conflicts neither with what is held nor with any
 *earlier* claim still waiting. A stream of small shared claims therefore
 cannot starve an exclusive one queued before them.
 
+**Backfill.** One exception, which never delays anyone queued: a later
+claim may go ahead of an earlier waiter it conflicts with when the
+waiter cannot start yet anyway and the later claim is sure to be gone
+before it could. Each waiter gets a *reservation*, the earliest moment
+it could start: the latest end among the holders it conflicts with, the
+moment enough capacity frees up, and no earlier than the reservation of
+any earlier waiter in its way. A holder with no end (no TTL) never ends
+here. The later claim must conflict with nothing held, and its TTL,
+counted from now, must end by the reservation of every earlier waiter it
+would be in the way of, so only a claim with a TTL can backfill. A quiet
+measurement queued behind a 3-hour job is not moved by a 5-minute build
+granted in between (the case behind this, 2026-11-30: a shared build
+queued behind a quiet request that was itself waiting on a shared
+holder). An expired claim is dropped at the next settle, so the TTL is
+the guarantee; a backfilled claim cannot be extended past it
+(:func:`extend_limit`).
+
+**Jump.** A claim made with ``jump`` (the operator's authorization, e.g.
+a build that needs 30 minutes beyond a shared holder's end) skips the
+queue: it is granted as soon as it conflicts with nothing held, and the
+waiters it is in the way of are postponed. It needs a TTL. Their new
+expected start comes from the reservations computed with and without it
+(:func:`postponed`), and the store logs a ``postponed`` event per waiter
+that a background waiter turns into a wake-up.
+
 A claim never conflicts with itself; two claims of the same session do
 conflict (one job per resource — opencoti bug-4004, two gates of one
 session overlapping on the same GPU, both void).
@@ -41,10 +66,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 
 SHARED, EXCLUSIVE, QUIET = "shared", "exclusive", "quiet"
 MODES = (SHARED, EXCLUSIVE, QUIET)
+#: The end of a claim with no end.
+NEVER = float("inf")
 _MODE_ALIASES = {"s": SHARED, "sh": SHARED, "shared": SHARED,
                  "x": EXCLUSIVE, "ex": EXCLUSIVE, "excl": EXCLUSIVE,
                  "exclusive": EXCLUSIVE,
@@ -156,6 +183,10 @@ class Claim:
     #: off it; False: use beside it freely (copy a file, light work);
     #: None: not stated. A quiet claim is always True (:func:`perf_of`).
     perf: Optional[bool] = None
+    #: Authorized to go ahead of the queue: granted as soon as it conflicts
+    #: with nothing held, postponing the waiters it is in the way of. Needs
+    #: a TTL, which bounds the postponement.
+    jump: bool = False
     extra: dict = field(default_factory=dict)
 
     @property
@@ -213,6 +244,9 @@ class Block:
     by: Optional[Claim]          # the conflicting claim, None for capacity
     kind: str                    # "conflict" | "capacity" | "queue"
     detail: str = ""
+    #: Queue blocks only: the longest TTL that would let the claim go
+    #: ahead now (backfill); NEVER = any TTL; None = not known.
+    ttl_limit_s: Optional[float] = None
 
     def describe(self) -> str:
         if self.kind == "capacity":
@@ -220,8 +254,22 @@ class Block:
         who = self.by.owner if self.by else "?"
         why = (f" — {self.by.reason}" if self.by and self.by.reason else "")
         verb = "queued before you by" if self.kind == "queue" else "held by"
-        return (f"{self.item} conflicts with {self.by.label() if self.by else '?'} "
-                f"{verb} {who}{why}")
+        text = (f"{self.item} conflicts with "
+                f"{self.by.label() if self.by else '?'} {verb} {who}{why}")
+        return text + self.backfill_hint()
+
+    def backfill_hint(self) -> str:
+        """How to go ahead of the queue without delaying it, or ''."""
+        lim = self.ttl_limit_s
+        if self.kind != "queue" or lim is None:
+            return ""
+        if lim == NEVER:
+            return ("; it waits on a holder with no end, so a claim with any "
+                    "--ttl would be granted now without delaying it")
+        if lim < 60:
+            return ""
+        return (f"; a claim with --ttl {int(lim // 60)}m or less would be "
+                f"granted now without delaying it")
 
 
 def blocker(claim: Claim, others: Sequence[Claim],
@@ -247,37 +295,178 @@ def blocker(claim: Claim, others: Sequence[Claim],
     return None
 
 
-def decide(granted: Sequence[Claim], waiting: Sequence[Claim],
-           capacity: dict[str, int]) -> list[Claim]:
-    """The waiting claims to grant now, in ``seq`` order.
+EndOf = Callable[[Claim], Optional[float]]
 
-    Strict FIFO among conflicting claims: a claim waits behind every
-    earlier waiting claim it conflicts with, even when that one is itself
-    blocked, which is what keeps an exclusive request from starving.
+
+def _conflicts(a: Claim, b: Claim) -> bool:
+    return a.id != b.id and any(items_conflict(i, j)
+                                for i in a.items for j in b.items)
+
+
+def _in_the_way(claim: Claim, of: Claim, capacity: dict[str, int]) -> bool:
+    """Would ``claim``, held, keep ``of`` from starting: a conflict, or a
+    share of a resource with a capacity that ``of`` also shares."""
+    if _conflicts(claim, of):
+        return True
+    capped = {i.resource for i in of.items
+              if i.mode == SHARED and i.resource in capacity}
+    return any(i.mode == SHARED and i.resource in capped for i in claim.items)
+
+
+def _free_from(claim: Claim, held: Sequence[Claim], ends: dict[str, float],
+               capacity: dict[str, int], now: float) -> float:
+    """The earliest moment the holders let ``claim`` in: every holder it
+    conflicts with gone, and enough capacity freed on each capped item."""
+    t = now
+    for h in held:
+        if _conflicts(claim, h):
+            t = max(t, ends.get(h.id, NEVER))
+    for it in claim.items:
+        cap = capacity.get(it.resource)
+        if it.mode != SHARED or cap is None:
+            continue
+        uses = sorted(((ends.get(h.id, NEVER), ot.units) for h in held
+                       if h.id != claim.id for ot in h.items
+                       if ot.resource == it.resource and ot.mode == SHARED),
+                      key=lambda e: e[0])
+        load = sum(u for _, u in uses)
+        for end, units in uses:
+            if load + it.units <= cap:
+                break
+            load -= units
+            t = max(t, end)
+    return t
+
+
+def plan(granted: Sequence[Claim], waiting: Sequence[Claim],
+         capacity: dict[str, int], *, now: Optional[float] = None,
+         end_of: Optional[EndOf] = None, allow_jump: bool = True
+         ) -> tuple[list[Claim], dict[str, float]]:
+    """The waiting claims to grant now, in ``seq`` order, and each claim
+    left waiting's reservation (the earliest it could start; see the
+    module's **Backfill**).
+
+    FIFO among conflicting claims: a claim waits behind every earlier
+    waiting claim it is in the way of, even when that one is itself
+    blocked, which is what keeps an exclusive request from starving —
+    unless its TTL ends by that claim's reservation, or it is a ``jump``
+    claim. Without ``now`` no claim backfills (strict FIFO).
+
+    A reservation assumes every claim holds its full TTL: holders until
+    their end, an earlier waiter in the way from its own reservation for
+    its TTL (no TTL: never done).
     """
+    end_of = end_of or (lambda c: None)
+    ends = {c.id: (end_of(c) or NEVER) for c in granted}
     held = list(granted)
     ahead: list[Claim] = []
+    reserved: dict[str, float] = {}
     out: list[Claim] = []
     for w in sorted(waiting, key=lambda c: c.seq):
-        if (blocker(w, held, capacity) is None
-                and blocker(w, held + ahead, capacity) is None):
+        in_way = [a for a in ahead if _in_the_way(w, a, capacity)]
+        free = blocker(w, held, capacity) is None
+        if free and (not in_way or (allow_jump and w.jump)):
+            ok = True
+        elif free and now is not None and w.ttl_s > 0:
+            ok = all(now + w.ttl_s <= reserved[a.id] for a in in_way)
+        else:
+            ok = False
+        if ok:
             out.append(w)
             held.append(w)
-        else:
-            ahead.append(w)
-    return out
+            ends[w.id] = now + w.ttl_s if (now is not None
+                                           and w.ttl_s > 0) else NEVER
+            continue
+        if now is not None:
+            reserved[w.id] = _reservation(w, held, ends, ahead, reserved,
+                                          capacity, now)
+        ahead.append(w)
+    if now is not None and any(c.jump for c in out):
+        # A jump granted later in the pass moves earlier waiters' starts:
+        # reserve again against everything granted now.
+        reserved = {}
+        for w in ahead:
+            reserved[w.id] = _reservation(
+                w, held, ends, [a for a in ahead if a.seq < w.seq], reserved,
+                capacity, now)
+    return out, reserved
+
+
+def _reservation(w: Claim, held: Sequence[Claim], ends: dict[str, float],
+                 ahead: Sequence[Claim], reserved: dict[str, float],
+                 capacity: dict[str, int], now: float) -> float:
+    """``w``'s earliest start: the holders let it in, and every earlier
+    waiter in its way has started and held its TTL (no TTL: never done)."""
+    t = _free_from(w, held, ends, capacity, now)
+    for a in ahead:
+        if _conflicts(w, a):
+            t = max(t, reserved[a.id] + a.ttl_s if a.ttl_s > 0 else NEVER)
+    return t
+
+
+def postponed(before: dict[str, float], after: dict[str, float]
+              ) -> dict[str, tuple[float, float]]:
+    """Waiters whose reservation moved later (by more than a second):
+    ``{id: (was, now)}``."""
+    return {cid: (before[cid], t) for cid, t in after.items()
+            if cid in before and t > before[cid] + 1.0}
+
+
+def decide(granted: Sequence[Claim], waiting: Sequence[Claim],
+           capacity: dict[str, int], *, now: Optional[float] = None,
+           end_of: Optional[EndOf] = None) -> list[Claim]:
+    """The waiting claims to grant now, in ``seq`` order (:func:`plan`)."""
+    return plan(granted, waiting, capacity, now=now, end_of=end_of)[0]
+
+
+def backfill_limit(claim: Claim, granted: Sequence[Claim],
+                   waiting: Sequence[Claim], capacity: dict[str, int], *,
+                   now: float, end_of: Optional[EndOf] = None
+                   ) -> Optional[float]:
+    """The latest end ``claim`` may have and still go ahead of the earlier
+    waiters it is in the way of (:data:`NEVER`: any finite one); None when
+    it is in no earlier waiter's way."""
+    earlier = [w for w in waiting if w.seq < claim.seq and w.id != claim.id]
+    others = [g for g in granted if g.id != claim.id]
+    _, reserved = plan(others, earlier, capacity, now=now, end_of=end_of)
+    limits = [reserved[w.id] for w in earlier
+              if w.id in reserved and _in_the_way(claim, w, capacity)]
+    return min(limits) if limits else None
+
+
+def extend_limit(claim: Claim, live: Sequence[Claim],
+                 capacity: dict[str, int], *, now: float,
+                 end_of: Optional[EndOf] = None) -> Optional[float]:
+    """How late a granted ``claim`` may end: a claim that went ahead of an
+    earlier waiter (backfill) must still be gone by that waiter's
+    reservation. None: no limit."""
+    granted = [c for c in live if c.state == "granted"]
+    waiting = [c for c in live if c.state == "waiting"]
+    return backfill_limit(claim, granted, waiting, capacity, now=now,
+                          end_of=end_of)
 
 
 def why_waiting(claim: Claim, granted: Sequence[Claim],
-                waiting: Sequence[Claim], capacity: dict[str, int]
-                ) -> Optional[Block]:
+                waiting: Sequence[Claim], capacity: dict[str, int], *,
+                now: Optional[float] = None,
+                end_of: Optional[EndOf] = None) -> Optional[Block]:
     """What a waiting claim is waiting for: a holder first, else an
-    earlier claim in the queue."""
+    earlier claim in the queue — with, given ``now``, the longest TTL
+    that would let it go ahead (``Block.ttl_limit_s``)."""
     b = blocker(claim, granted, capacity)
     if b is not None:
         return b
     earlier = [w for w in waiting if w.seq < claim.seq]
-    return blocker(claim, list(granted) + earlier, capacity, kind="queue")
+    b = blocker(claim, list(granted) + earlier, capacity, kind="queue")
+    if b is None or now is None:
+        return b
+    limit = backfill_limit(claim, granted, waiting, capacity, now=now,
+                           end_of=end_of)
+    if limit is None:
+        return b
+    return Block(b.item, b.by, b.kind, b.detail,
+                 ttl_limit_s=(NEVER if limit == NEVER
+                              else max(0.0, limit - now)))
 
 
 def covers(held: Claim, wanted: Sequence[Item]) -> bool:

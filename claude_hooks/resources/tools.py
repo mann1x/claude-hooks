@@ -9,10 +9,17 @@ and answers with the exact background command (``claude-hooks-res wait
 from __future__ import annotations
 
 import logging
+import time
 from typing import Optional
 
 from claude_hooks.resources import model
 from claude_hooks.resources.model import Claim, SpecError
+
+
+def _end_of(c: Claim):
+    """A granted claim's end (``ResourceStore.end_of``, imported late)."""
+    from claude_hooks.resources.store import ResourceStore
+    return ResourceStore.end_of(c)
 
 log = logging.getLogger("claude_hooks.resources.tools")
 
@@ -58,7 +65,13 @@ def tool_catalog() -> list[dict]:
                           "it. Quiet claims are always true. Say it: "
                           "unstated, others must guess.")},
              "queue": {"type": "boolean",
-                       "description": "keep the booking when busy"}},
+                       "description": "keep the booking when busy"},
+             "jump": {"type": "boolean",
+                      "description": (
+                          "go ahead of the queue — only when the operator "
+                          "authorized it. Needs ttl. Granted as soon as "
+                          "nothing held conflicts; queued claims are "
+                          "postponed and their waiters told.")}},
              "required": ["resources", "reason"]}},
         {"name": "resource-release",
          "description": (
@@ -81,7 +94,13 @@ def tool_catalog() -> list[dict]:
              "resources": {"type": "array", "items": {"type": "string"}},
              "all": {"type": "boolean"},
              "ttl": {"type": "string", "description": "e.g. 2h"},
-             "by": {"type": "string", "description": "e.g. 1h"}}}},
+             "by": {"type": "string", "description": "e.g. 1h"},
+             "jump": {"type": "boolean",
+                      "description": (
+                          "extend past a queued claim's expected start, "
+                          "postponing it (operator-authorized only); "
+                          "without it a claim that went ahead of the queue "
+                          "is capped there")}}}},
         {"name": "resource-check",
          "description": "Would these resources be granted now? Books "
                         "nothing.",
@@ -146,6 +165,12 @@ def _perf_arg(a: dict):
     raise SpecError(f"perf must be true or false, not {v!r}")
 
 
+def _bool(v) -> bool:
+    if isinstance(v, bool) or v is None:
+        return bool(v)
+    return str(v).strip().lower() in ("true", "yes", "1", "on")
+
+
 class ResourceTools:
     """The tools bound to the session this server runs for."""
 
@@ -179,6 +204,10 @@ class ResourceTools:
                     lines.append(f"WAIT#{o.position} " + _line(o.claim))
                     if o.block:
                         lines.append(f"       waiting: {o.block.describe()}")
+                    if o.starts_at is not None:
+                        from claude_hooks.resources.store import when
+                        lines.append(f"       expected start: "
+                                     f"{when(o.starts_at)}")
             return "\n".join(lines)
         if name == "resource-acquire":
             from claude_hooks.resources.cli import parse_duration
@@ -187,16 +216,21 @@ class ResourceTools:
             owner = self._owner_fn()
             out = st.request(items, owner, reason=str(a.get("reason") or ""),
                              ttl_s=parse_duration(a.get("ttl")),
-                             perf=_perf_arg(a))
+                             perf=_perf_arg(a), jump=_bool(a.get("jump")))
             if out.granted:
                 verb = "ALREADY HELD" if out.reused else "GRANTED"
                 hint = ("" if model.perf_of(out.claim) is not None else
                         " Timing not stated: pass perf=true for a "
                         "measurement or perf=false so others know they may "
                         "work beside it.")
+                from claude_hooks.resources.store import when
+                moved = "".join(
+                    f"\nPOSTPONED {w.id}: {w.label()} of {w.owner} — "
+                    f"expected start {when(t)} (was {when(was)}); its "
+                    f"waiter is told." for w, was, t in out.postponed)
                 return (f"{verb} {out.claim.id}: {out.claim.label()} "
                         f"[{model.perf_tag(out.claim)}]. Release with "
-                        f"resource-release when done.{hint}")
+                        f"resource-release when done.{hint}{moved}")
             why = out.block.describe() if out.block else "busy"
             if a.get("queue"):
                 note = ("\nNOTE: blocked by a claim of this same session — "
@@ -205,7 +239,7 @@ class ResourceTools:
                         f"{why}.{note}\nRun this as a background command; it "
                         f"exits as soon as the claim is granted (or, booking "
                         f"kept, with code 4 when the claim ahead is "
-                        f"extended):\n"
+                        f"extended or the booking is postponed):\n"
                         f"  claude-hooks-res wait --claim {out.claim.id}")
             st.release([out.claim.id], session_id=owner.session_id,
                        event="cancelled")
@@ -240,14 +274,19 @@ class ResourceTools:
                 return "Name claims, resources, or all=true."
             done, refused = st.extend(ids, session_id=owner.session_id,
                                       resources=names, ttl_s=ttl, by_s=by,
+                                      jump=_bool(a.get("jump")),
                                       **_proc_of(owner))
             lines = [(f"EXTENDED {c.id}: {c.label()} until "
                       f"{c.expires_at[:19].replace('T', ' ')} UTC (was "
-                      f"{was[:19].replace('T', ' ') or 'no end'})")
+                      f"{was[:19].replace('T', ' ') or 'no end'})"
+                      + (f" — {c.extra['extend_capped']}"
+                         if c.extra.get("extend_capped") else ""))
                      if c.state == "granted" else
                      f"EXTENDED {c.id}: {c.label()} for {c.ttl_s // 60} min "
                      f"once granted" for c, was in done]
-            lines += [f"REFUSED {c.id}: held by {c.owner}, not this session"
+            lines += [f"REFUSED {c.id}: {c.extra['extend_capped']}"
+                      if c.extra.get("extend_capped") else
+                      f"REFUSED {c.id}: held by {c.owner}, not this session"
                       for c in refused]
             return "\n".join(lines) or ("Nothing to extend: no claim of this "
                                         "session that would end later.")
@@ -258,7 +297,8 @@ class ResourceTools:
             probe = Claim(id="?", seq=1 << 62, items=items)
             b = model.why_waiting(probe, [o.claim for o in outs if o.granted],
                                   [o.claim for o in outs if not o.granted],
-                                  capacity)
+                                  capacity, now=time.time(),
+                                  end_of=_end_of)
             return (f"FREE: {probe.label()}" if b is None
                     else f"BUSY: {b.describe()}")
         if name == "resource-define":

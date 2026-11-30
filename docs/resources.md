@@ -74,6 +74,73 @@ half-held claims, and no two sessions each holding what the other needs.
 The queue is first come, first served: a claim is granted only when it
 conflicts neither with what is held nor with an earlier claim still
 waiting, so a stream of small shared claims cannot starve an exclusive one.
+
+**Backfill.** The one exception never delays anyone in the queue. A later
+claim goes ahead of an earlier waiter when that waiter cannot start yet
+anyway and the later claim will be gone before it could. Each waiter's
+*reservation* is the earliest moment it could start: the latest end among
+the holders it conflicts with, when enough capacity frees up, and no
+earlier than any earlier waiter in its way. A holder with no TTL never
+ends. A claim that conflicts with nothing held and whose TTL, counted from
+now, ends by the reservation of every earlier waiter it would be in the
+way of is granted at once. So **give claims a `--ttl`**: without one a
+claim never backfills. The case behind it (2026-11-30): a 2-minute
+`solidpc:shared` build sat behind xOllama's queued `solidpc:quiet`, which
+was itself waiting for RomulusAI's `solidpc:shared` to end hours later.
+The waiting line says how short a TTL would get in:
+
+```
+waiting: solidpc:shared conflicts with solidpc:quiet queued before you by
+xollama@solidpc — …; a claim with --ttl 176m or less would be granted now
+without delaying it
+```
+
+`claude-hooks-res check` (and MCP `resource-check`) print the same. A
+claim granted this way cannot be extended past that reservation:
+`extend` caps it there and says so (`REFUSED … capped at …` when there is
+nothing left to add). A waiter can still start later than its reservation
+when a holder leaves early and a backfilled claim is still running, but
+never later than the reservation itself.
+
+A reservation assumes every claim holds its full TTL: holders until their
+end, an earlier waiter from its own reservation for its TTL (an earlier
+waiter with no TTL is never done). `status` shows it on every waiting
+line as `expected start`.
+
+**Jump (operator-authorized).** When the work cannot wait — a build that
+needs 30 minutes beyond the shared holder's end, with a quiet measurement
+queued behind — pass `--jump` (MCP `jump: true`) **only when the operator
+authorized it**:
+
+```bash
+claude-hooks-res acquire solidpc:shared --ttl 90m --no-perf --jump -r "cline build (owner OK)"
+#   GRANTED …
+#     POSTPONED f1420fd1e4ac: solidpc:quiet of xollama@solidpc — expected start
+#     2026-11-30 15:52 UTC (was 15:22 UTC); its waiter is told
+```
+
+A jump is granted as soon as it conflicts with nothing held — it never
+overrides a holder — and postpones the queued claims it is in the way of.
+It needs a `--ttl`, which bounds the postponement. `extend --jump` (MCP
+`resource-extend` `jump`) extends past a queued claim's expected start the
+same way, lifting the backfill cap.
+
+**Postponed waiters are told.** Each postponed claim gets a `postponed`
+event naming who moved it and its new expected start (`claude-hooks-res
+events`). Its background waiter — the `claude-hooks-res wait` every queued
+claim runs — prints
+
+```
+POSTPONED f1420fd1e4ac: expected start now 2026-11-30 15:52 UTC (was 15:22 UTC)
+— by ollama@solidpc (solidpc:shared, jumped the queue — cline build (owner OK)) …;
+booking kept at position 1
+```
+
+and exits 4 with the booking kept, the same wake-up as an extension of
+the claim ahead, so the session hears it at once and re-arms the waiter
+(`wait --claim <id>`), or keeps waiting through moves with `--no-wake`. An
+ordinary extension that moves a waiter's expected start logs the same
+event.
 Asking again for what the session already holds is not a second claim:
 `acquire` answers `ALREADY HELD` with the existing one (exit 0). A second
 *job* of the same session — a `run` wrapper or a `--follow-pid` claim,
