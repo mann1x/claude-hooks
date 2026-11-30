@@ -28,6 +28,17 @@ release with the auto-generated source archive
   `resource-check` now name the longest TTL that would be granted now.
   See `docs/resources.md` "Backfill".
 
+### Added
+- **Jump the resource queue, with the operator's authorization.**
+  `claude-hooks-res acquire|book|wait|run --jump` (MCP `jump: true`, TTL
+  required) is granted as soon as nothing held conflicts and postpones the
+  queued claims it is in the way of; `extend --jump` extends past a queued
+  claim's expected start. Every postponed claim gets a `postponed` event,
+  and its background `claude-hooks-res wait` prints `POSTPONED` with the
+  new expected start and who moved it and exits 4 (booking kept), so the
+  waiting session is told at once. Waiting lines and `status` show each
+  claim's expected start.
+
 ## [2.1.0] — 2026-11-27
 
 ### Added

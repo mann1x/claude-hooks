@@ -75,7 +75,8 @@ HOWTO = ("Resources: before using a shared host, GPU, pod or the cloud "
          "do light work beside it); quiet is always a measurement. Give "
          "a `ttl`: a claim queued only behind another waiter goes ahead "
          "when it will be done before that one could start (`check` "
-         "names the longest TTL that would).")
+         "names the longest TTL that would). `jump` goes ahead of the "
+         "queue, postponing it — only when the operator authorized it.")
 
 
 def session_block(*, event: dict, config: Optional[dict] = None) -> str:

@@ -80,7 +80,7 @@ def statements(dialect: str) -> list[str]:
 CLAIM_COLUMNS = ("seq", "id", "items", "state", "session_id", "alias", "host",
                  "pid", "pid_started", "reason", "cwd", "created_at",
                  "granted_at", "renewed_at", "expires_at", "lease_s", "ttl_s",
-                 "perf")
+                 "perf", "jump")
 #: Columns added after the table was first made, oldest first, with the
 #: statement that adds each. A table missing some is read with
 #: :func:`readable_columns` until the first locked write migrates it.
@@ -94,9 +94,12 @@ ADDED_CLAIM_COLUMNS = (
     # because a shared GPU claim for an index rebuild did not say it was
     # not a measurement.
     ("perf", "ALTER TABLE resource_claims ADD COLUMN perf INTEGER"),
+    # Authorized to go ahead of the queue (2026-11-30): 1, else NULL / 0.
+    ("jump", "ALTER TABLE resource_claims ADD COLUMN jump INTEGER"),
 )
 #: A table made before ``ttl_s`` existed (2026-10-24).
-LEGACY_CLAIM_COLUMNS = CLAIM_COLUMNS[:-2]
+LEGACY_CLAIM_COLUMNS = tuple(c for c in CLAIM_COLUMNS
+                             if c not in {n for n, _ in ADDED_CLAIM_COLUMNS})
 
 
 def readable_columns(present: set[str]) -> tuple[str, ...]:

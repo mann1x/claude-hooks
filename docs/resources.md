@@ -101,6 +101,46 @@ claim granted this way cannot be extended past that reservation:
 nothing left to add). A waiter can still start later than its reservation
 when a holder leaves early and a backfilled claim is still running, but
 never later than the reservation itself.
+
+A reservation assumes every claim holds its full TTL: holders until their
+end, an earlier waiter from its own reservation for its TTL (an earlier
+waiter with no TTL is never done). `status` shows it on every waiting
+line as `expected start`.
+
+**Jump (operator-authorized).** When the work cannot wait — a build that
+needs 30 minutes beyond the shared holder's end, with a quiet measurement
+queued behind — pass `--jump` (MCP `jump: true`) **only when the operator
+authorized it**:
+
+```bash
+claude-hooks-res acquire solidpc:shared --ttl 90m --no-perf --jump -r "cline build (owner OK)"
+#   GRANTED …
+#     POSTPONED f1420fd1e4ac: solidpc:quiet of xollama@solidpc — expected start
+#     2026-11-30 15:52 UTC (was 15:22 UTC); its waiter is told
+```
+
+A jump is granted as soon as it conflicts with nothing held — it never
+overrides a holder — and postpones the queued claims it is in the way of.
+It needs a `--ttl`, which bounds the postponement. `extend --jump` (MCP
+`resource-extend` `jump`) extends past a queued claim's expected start the
+same way, lifting the backfill cap.
+
+**Postponed waiters are told.** Each postponed claim gets a `postponed`
+event naming who moved it and its new expected start (`claude-hooks-res
+events`). Its background waiter — the `claude-hooks-res wait` every queued
+claim runs — prints
+
+```
+POSTPONED f1420fd1e4ac: expected start now 2026-11-30 15:52 UTC (was 15:22 UTC)
+— by ollama@solidpc (solidpc:shared, jumped the queue — cline build (owner OK)) …;
+booking kept at position 1
+```
+
+and exits 4 with the booking kept, the same wake-up as an extension of
+the claim ahead, so the session hears it at once and re-arms the waiter
+(`wait --claim <id>`), or keeps waiting through moves with `--no-wake`. An
+ordinary extension that moves a waiter's expected start logs the same
+event.
 Asking again for what the session already holds is not a second claim:
 `acquire` answers `ALREADY HELD` with the existing one (exit 0). A second
 *job* of the same session — a `run` wrapper or a `--follow-pid` claim,

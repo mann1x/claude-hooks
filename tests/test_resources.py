@@ -462,7 +462,9 @@ class TestExtend:
         clock.t += 3700                     # past the old end
         assert st.get(a.claim.id).granted
         assert not st.get(b.claim.id).granted
-        assert st.events(5)[0]["event"] == "extended"
+        ev = st.events(5)
+        assert [e["event"] for e in ev[:2]] == ["postponed", "extended"]
+        assert ev[0]["claim_id"] == b.claim.id      # the waiter is told
 
     def test_by_adds_to_the_current_end_and_nothing_shortens(self, db):
         clock = Clock()
@@ -787,3 +789,127 @@ class TestBackfillStore:
         assert not st.get(q.claim.id).granted
         clock.t += 3601
         assert st.get(q.claim.id).granted
+
+
+class TestJump:
+    """The operator authorizes a claim to go ahead of the queue: granted as
+    soon as nothing held conflicts, the waiters it is in the way of are
+    postponed, and their waiters are told (2026-11-30)."""
+    NOW = 1_000_000.0
+
+    def W(self, seq, *specs, ttl=0, end=None, state="waiting", jump=False):
+        c = C(seq, *specs, state=state, session=f"s{seq}")
+        c.ttl_s, c.jump = ttl, jump
+        if end is not None:
+            c.extra["end"] = end
+        return c
+
+    def plan(self, held, waiting, **kw):
+        return model.plan(held, waiting, {}, now=self.NOW,
+                          end_of=lambda c: c.extra.get("end"), **kw)
+
+    def test_a_jump_past_the_holders_end_postpones_the_quiet_waiter(self):
+        romulus = self.W(1, "solidpc:s", state="granted", end=self.NOW + 600)
+        quiet = self.W(2, "solidpc:q", ttl=18000)
+        build = self.W(3, "solidpc:s", ttl=600 + 1800, jump=True)
+        _, before = self.plan([romulus], [quiet, build], allow_jump=False)
+        grants, after = self.plan([romulus], [quiet, build])
+        assert [c.seq for c in grants] == [3]
+        assert model.postponed(before, after) == {
+            quiet.id: (self.NOW + 600, self.NOW + 2400)}
+
+    def test_a_jump_never_overrides_a_holder(self):
+        held = self.W(1, "gpu0:x", state="granted", end=self.NOW + 600)
+        grants, _ = self.plan([held], [self.W(2, "gpu0:s", ttl=60, jump=True)])
+        assert grants == []
+
+    def test_an_earlier_waiters_ttl_counts_in_a_later_reservation(self):
+        romulus = self.W(1, "solidpc:s", state="granted", end=self.NOW + 600)
+        q1 = self.W(2, "solidpc:q", ttl=3600)
+        q2 = self.W(3, "solidpc:q", ttl=60)
+        _, res = self.plan([romulus], [q1, q2])
+        assert res[q1.id] == self.NOW + 600
+        assert res[q2.id] == self.NOW + 600 + 3600
+
+
+class TestJumpStore:
+    def test_the_operators_case_end_to_end(self, db):
+        clock = Clock()
+        st = mk(db, clock=clock)
+        assert st.request(items("solidpc:s"), owner("romulus"),
+                          ttl_s=3600).granted
+        q = st.request(items("solidpc:q"), owner("xollama", pid=4242),
+                       ttl_s=18000)
+        assert q.starts_at == clock.t + 3600
+        with pytest.raises(SpecError, match="jump needs a ttl"):
+            st.request(items("solidpc:s"), owner("ollama"), jump=True)
+        build = st.request(items("solidpc:s"), owner("ollama", pid=4343),
+                           ttl_s=3600 + 1800, jump=True)
+        assert build.granted
+        (w, was, then), = build.postponed
+        assert w.id == q.claim.id and (was, then) == (clock.t + 3600,
+                                                      clock.t + 5400)
+        assert st.get(q.claim.id).starts_at == clock.t + 5400
+        detail = st.last_event(q.claim.id, "postponed")
+        assert "ollama" in detail and "jumped the queue" in detail
+        st.release(session_id="romulus")
+        clock.t += 3601
+        assert not st.get(q.claim.id).granted        # the build still runs
+        clock.t += 1800
+        assert st.get(q.claim.id).granted
+
+    def test_extend_jump_lifts_the_backfill_cap_and_tells_the_waiter(self, db):
+        clock = Clock()
+        st = mk(db, clock=clock)
+        st.request(items("solidpc:s"), owner("romulus"), ttl_s=3600)
+        q = st.request(items("solidpc:q"), owner("xollama", pid=4242))
+        assert st.request(items("solidpc:s"), owner("ollama"),
+                          ttl_s=600).granted          # backfilled
+        done, _ = st.extend(session_id="ollama", ttl_s=5400)
+        assert parse_iso(done[0][0].expires_at) == clock.t + 3600   # capped
+        done, _ = st.extend(session_id="ollama", ttl_s=5400, jump=True)
+        assert parse_iso(done[0][0].expires_at) == clock.t + 5400
+        assert st.get(q.claim.id).starts_at == clock.t + 5400
+        assert "extended" in st.last_event(q.claim.id, "postponed")
+
+    def test_the_waiter_wakes_on_a_postponement(self, db):
+        st = mk(db)
+        st.request(items("solidpc:s"), owner("romulus"), ttl_s=3600)
+        q = st.request(items("solidpc:q"), owner("xollama", pid=4242))
+        seen = []
+
+        def on_postponed(out, was, detail):
+            seen.append((out.starts_at - was, detail))
+            return True
+
+        result = {}
+        t = threading.Thread(target=lambda: result.update(out=mk(db).wait(
+            q.claim.id, timeout_s=20, on_postponed=on_postponed)))
+        t.start()
+        time.sleep(1.0)
+        assert mk(db).request(items("solidpc:s"), owner("ollama"),
+                              ttl_s=5400, jump=True).granted
+        t.join(25)
+        assert not t.is_alive() and not result["out"].granted
+        (delta, detail), = seen
+        assert delta == pytest.approx(1800, abs=5) and "ollama" in detail
+
+
+class TestJumpCli:
+    def test_jump_grants_and_the_queued_waiter_exits_4(self, tmp_path):
+        env = {"CLAUDE_HOOKS_RESOURCES_DB": str(tmp_path / "r.db")}
+        assert cli("--session", "R", "acquire", "solidpc:s", "--ttl", "1h",
+                   "--no-perf", env=env).returncode == 0
+        e = dict(os.environ, **env, CLAUDE_HOOKS_CLIENT_PID="0")
+        w = subprocess.Popen([sys.executable, "-m", "claude_hooks.resources.cli",
+                              "--session", "X", "wait", "solidpc:quiet",
+                              "--ttl", "5h", "--timeout", "40s"], cwd=REPO,
+                             env=e, stdout=subprocess.PIPE, text=True)
+        time.sleep(2.0)
+        j = cli("--session", "O", "acquire", "solidpc:s", "--ttl", "90m",
+                "--no-perf", "--jump", "-r", "build", env=env)
+        assert j.returncode == 0 and "GRANTED" in j.stdout
+        assert "POSTPONED" in j.stdout
+        out, _ = w.communicate(timeout=40)
+        assert w.returncode == 4, out
+        assert "POSTPONED" in out and "build" in out and "expected start" in out

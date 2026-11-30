@@ -98,7 +98,7 @@ class TestStore:
     def test_migrations_add_only_what_is_missing(self):
         assert schema.migrations("sqlite", set(schema.CLAIM_COLUMNS)) == []
         assert [m.split()[5] for m in schema.migrations(
-            "sqlite", set(schema.LEGACY_CLAIM_COLUMNS))] == ["ttl_s", "perf"]
+            "sqlite", set(schema.LEGACY_CLAIM_COLUMNS))] == ["ttl_s", "perf", "jump"]
 
 
 class TestPerfHolder:

@@ -35,7 +35,7 @@ import os
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Sequence
@@ -95,6 +95,12 @@ class Outcome:
     reused: bool = False
     block: Optional[Block] = None
     position: int = 0                 # 1 = next in line among waiters
+    #: Waiting: the earliest it could start if every claim holds its full
+    #: TTL (``model.NEVER``: not before a claim with no end goes).
+    starts_at: Optional[float] = None
+    #: Granted with ``jump``: the waiters it postponed,
+    #: ``[(claim, was, now)]`` in reservation seconds.
+    postponed: list = field(default_factory=list)
 
     @property
     def self_blocked(self) -> bool:
@@ -106,6 +112,21 @@ class Outcome:
                     and by.session_id == self.claim.session_id
                     and _same_process(by, self.claim.pid,
                                       self.claim.pid_started))
+
+
+def when(t: Optional[float]) -> str:
+    """A reservation as ``YYYY-MM-DD HH:MM UTC``; NEVER as 'no set time'."""
+    if t is None or t == model.NEVER:
+        return "no set time"
+    return datetime.fromtimestamp(t, timezone.utc).strftime(
+        "%Y-%m-%d %H:%M UTC")
+
+
+def _postpone_detail(by: Claim, was: float, then: float, how: str) -> str:
+    """The ``postponed`` event's text: who moved the waiter, and where."""
+    why = f" — {by.reason}" if by.reason else ""
+    return (f"by {by.owner} ({by.label()}, {how}{why}): expected start "
+            f"{when(then)} (was {when(was)})")
 
 
 def _same_process(c: Claim, pid: Optional[int],
@@ -304,7 +325,8 @@ class ResourceStore:
                 lease_s=int(r["lease_s"] or 0),
                 ttl_s=int(r.get("ttl_s") or 0),
                 perf=(bool(r["perf"]) if r.get("perf") is not None
-                      else None)))
+                      else None),
+                jump=bool(r.get("jump") or 0)))
         return out
 
     def _capacity(self, cur) -> dict[str, int]:
@@ -374,8 +396,24 @@ class ResourceStore:
         granted = [c for c in live if c.state == "granted"]
         waiting = [c for c in live if c.state == "waiting"]
         now_iso = self._now_iso()
-        for c in model.decide(granted, waiting, capacity, now=now,
-                              end_of=self.end_of):
+        grants, after = model.plan(granted, waiting, capacity, now=now,
+                                   end_of=self.end_of)
+        self._postponed = []
+        jumpers = [c for c in grants if c.jump]
+        if jumpers:
+            _, before = model.plan(granted, waiting, capacity, now=now,
+                                   end_of=self.end_of, allow_jump=False)
+            moved = model.postponed(before, after)
+            for w in waiting:
+                if w.id not in moved:
+                    continue
+                was, then = moved[w.id]
+                by = next((j for j in jumpers
+                           if model._in_the_way(j, w, capacity)), jumpers[0])
+                self._event(cur, w, "postponed", _postpone_detail(
+                    by, was, then, "jumped the queue"))
+                self._postponed.append((by, w, was, then))
+        for c in grants:
             # The TTL bounds the hold, so it starts here, not at the request.
             exp = (iso(datetime.fromtimestamp(now + c.ttl_s, timezone.utc))
                    if c.ttl_s > 0 else c.expires_at)
@@ -401,7 +439,8 @@ class ResourceStore:
                 reason: str = "", ttl_s: float = 0,
                 lease_s: int = DEFAULT_LEASE_S,
                 reuse: bool = True,
-                perf: Optional[bool] = None) -> Outcome:
+                perf: Optional[bool] = None,
+                jump: bool = False) -> Outcome:
         """Queue a claim and grant it at once if it can be. With ``reuse``,
         a granted claim of the same session that follows the same process
         and already covers ``items`` is returned instead of queueing a
@@ -412,6 +451,10 @@ class ResourceStore:
         if not items:
             raise model.SpecError("a claim needs at least one resource")
         model.check_perf(items, perf)
+        if jump and not (ttl_s and ttl_s > 0):
+            raise model.SpecError(
+                "jump needs a ttl: it postpones the queue, and the ttl says "
+                "for how long")
 
         def go(cur):
             live, capacity, _ = self._settle(cur)
@@ -435,8 +478,10 @@ class ResourceStore:
             cur.execute(self._q(
                 "INSERT INTO resource_claims (id, items, state, session_id, "
                 "alias, host, pid, pid_started, reason, cwd, created_at, "
-                "renewed_at, expires_at, lease_s, ttl_s, perf) VALUES "
-                "(?, ?, 'waiting', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)"),
+                "renewed_at, expires_at, lease_s, ttl_s, perf"
+                + (", jump" if jump else "") + ") VALUES "
+                "(?, ?, 'waiting', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?"
+                + (", 1" if jump else "") + ")"),
                 (cid, json.dumps([i.as_list() for i in items]),
                  owner.session_id, owner.alias, owner.host or self.host,
                  owner.pid, owner.pid_started, reason[:500], owner.cwd,
@@ -453,7 +498,11 @@ class ResourceStore:
             if mine.state != "granted":
                 self._event(cur, mine, "queued", reason)
                 self._notify(cur)
-            return self._outcome(mine, live, capacity)
+            out = self._outcome(mine, live, capacity)
+            out.postponed = [(w, was, then) for by, w, was, then
+                             in getattr(self, "_postponed", [])
+                             if by.id == mine.id]
+            return out
 
         return self._run(go)
 
@@ -464,9 +513,13 @@ class ResourceStore:
         granted = [x for x in live if x.state == "granted"]
         waiting = [x for x in live if x.state == "waiting"]
         pos = 1 + sum(1 for w in waiting if w.seq < c.seq)
+        now = self._clock()
+        _, reserved = model.plan(granted, waiting, capacity, now=now,
+                                 end_of=self.end_of)
         return Outcome(c, False, block=model.why_waiting(
-            c, granted, waiting, capacity, now=self._clock(),
-            end_of=self.end_of), position=pos)
+            c, granted, waiting, capacity, now=now,
+            end_of=self.end_of), position=pos,
+            starts_at=reserved.get(c.id))
 
     def get(self, claim_id: str) -> Optional[Outcome]:
         """Settle, then where ``claim_id`` stands; None once it is gone."""
@@ -580,7 +633,8 @@ class ResourceStore:
                resources: Iterable[str] = (), ttl_s: float = 0,
                by_s: float = 0, force: bool = False,
                pid: Optional[int] = None,
-               pid_started: Optional[float] = None
+               pid_started: Optional[float] = None,
+               jump: bool = False
                ) -> tuple[list[tuple[Claim, str]], list[Claim]]:
         """Move claims' expiry in place: the claim keeps its id, its grant
         and its place in the queue, which a release + acquire loses (a FIFO
@@ -598,6 +652,10 @@ class ResourceStore:
             live, capacity, _ = self._settle(cur)
             now = self._clock()
             done, refused = [], []
+            waiting = [c for c in live if c.state == "waiting"]
+            _, before = model.plan([c for c in live if c.state == "granted"],
+                                   waiting, capacity, now=now,
+                                   end_of=self.end_of)
             for c in live:
                 mine = _of_session(c, session_id, pid, pid_started,
                                    self.host)
@@ -634,8 +692,9 @@ class ResourceStore:
                           current + by_s if by_s > 0 else 0)
                 # A claim that went ahead of an earlier waiter (backfill)
                 # stays gone by that waiter's reservation.
-                limit = model.extend_limit(c, live, capacity, now=now,
-                                           end_of=self.end_of)
+                limit = (None if jump else
+                         model.extend_limit(c, live, capacity, now=now,
+                                            end_of=self.end_of))
                 capped = limit is not None and end > limit
                 if capped:
                     end = limit
@@ -659,6 +718,18 @@ class ResourceStore:
                                else ""))
                 done.append((c, was))
             if done:
+                _, after = model.plan(
+                    [c for c in live if c.state == "granted"], waiting,
+                    capacity, now=now, end_of=self.end_of)
+                for w in waiting:
+                    moved = model.postponed(before, after).get(w.id)
+                    if moved is None:
+                        continue
+                    by = next((c for c, _ in done
+                               if model._in_the_way(c, w, capacity)),
+                              done[0][0])
+                    self._event(cur, w, "postponed", _postpone_detail(
+                        by, moved[0], moved[1], "extended"))
                 self._notify(cur, "extended")
             return done, refused
 
@@ -749,6 +820,16 @@ class ResourceStore:
             return bool(n)
         return self._run(go)
 
+    def last_event(self, claim_id: str, event: str) -> str:
+        """The detail of ``claim_id``'s latest ``event``, or ''."""
+        def go(cur):
+            cur.execute(self._q(
+                "SELECT detail FROM resource_events WHERE claim_id = ? AND "
+                "event = ? ORDER BY seq DESC LIMIT 1"), (claim_id, event))
+            row = cur.fetchone()
+            return row[0] if row else ""
+        return self._run(go)
+
     def events(self, limit: int = 50) -> list[dict]:
         def go(cur):
             cur.execute(self._q(
@@ -774,11 +855,19 @@ class ResourceStore:
              renew_every_s: float = 60.0,
              on_update: Optional[Callable[[Outcome], None]] = None,
              on_extended: Optional[Callable[[Outcome, str], bool]] = None,
+             on_postponed: Optional[Callable[[Outcome, float, str], bool]]
+             = None,
              stop: Optional[threading.Event] = None) -> Optional[Outcome]:
         """Block until ``claim_id`` is granted (returns its outcome), is
         gone (None: released, expired, its holder died) or ``timeout_s``
         passes (returns the waiting outcome). On Postgres the wait is a
         ``LISTEN``: a release anywhere wakes it within one round trip.
+
+        ``on_postponed(outcome, was, detail)`` is called when the claim's
+        expected start moves later for another reason (a claim jumped the
+        queue, or one ahead was extended without being the blocker shown),
+        ``was`` the old expected start and ``detail`` the latest
+        ``postponed`` event's text; returning true ends the wait the same way.
 
         ``on_extended(outcome, was)`` is called when the claim it waits
         behind is extended (its end moved later, ``was`` the old end);
@@ -796,22 +885,32 @@ class ResourceStore:
         last_renew = self._clock()
         last_seen = None
         ends: dict[str, str] = {}
+        last_start: Optional[float] = None
         try:
             while True:
                 out = self.get(claim_id)
                 if out is None or out.granted:
                     return out
                 by = out.block.by if out.block else None
+                extended = False
                 if by is not None:
                     was = ends.get(by.id)
                     ends[by.id] = by.expires_at
                     # ``was`` empty: the blocker had no end yet (a queued
                     # claim gets one at its grant), which is no extension.
-                    if (was and on_extended is not None
-                            and (parse_iso(by.expires_at) or 0)
-                            > (parse_iso(was) or 0)
+                    extended = bool(was and (parse_iso(by.expires_at) or 0)
+                                    > (parse_iso(was) or 0))
+                    if (extended and on_extended is not None
                             and on_extended(out, was)):
                         return out
+                start = out.starts_at
+                if (not extended and on_postponed is not None
+                        and last_start is not None and start is not None
+                        and start > last_start + 1.0):
+                    detail = self.last_event(claim_id, "postponed")
+                    if on_postponed(out, last_start, detail):
+                        return out
+                last_start = start
                 key = (out.position, out.block.describe() if out.block else "")
                 if on_update is not None and key != last_seen:
                     on_update(out)

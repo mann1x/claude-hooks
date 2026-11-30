@@ -105,6 +105,14 @@ PERF_HINT = ("say whether timing matters to it: --perf (a measurement: keep "
              "load off) or --no-perf (others may use it lightly beside you)")
 
 
+def _jump_opt(p) -> None:
+    p.add_argument("--jump", action="store_true",
+                   help="go ahead of the queue (needs --ttl): granted as soon as "
+                        "nothing held conflicts, postponing queued claims, "
+                        "whose waiters are told. Only when the operator "
+                        "authorized it")
+
+
 def _perf_opts(p) -> None:
     g = p.add_mutually_exclusive_group()
     g.add_argument("--perf", dest="perf", action="store_const", const=True,
@@ -129,6 +137,9 @@ def cmd_status(args) -> int:
                         "since": o.claim.granted_at
                         or o.claim.created_at, "expires_at": o.claim.expires_at,
                         "position": o.position,
+                        "expected_start": o.starts_at
+                        if o.starts_at not in (None, model.NEVER) else None,
+                        "jump": o.claim.jump,
                         "waiting_for": o.block.describe() if o.block else ""}
                        for o in outs],
             "definitions": defs}, indent=2))
@@ -143,6 +154,9 @@ def cmd_status(args) -> int:
         print(f"WAIT#{o.position} " + _fmt_claim(o.claim))
         if o.block:
             print(f"        waiting: {o.block.describe()}")
+        if o.starts_at is not None:
+            from claude_hooks.resources.store import when
+            print(f"        expected start: {when(o.starts_at)}")
     if defs and args.defs:
         print("\ndefinitions:")
         for d in defs:
@@ -157,7 +171,8 @@ def _request(args, *, own_process: bool = False):
         items, _owner(args, own_process=own_process), reason=args.reason or "",
         ttl_s=parse_duration(args.ttl), lease_s=int(parse_duration(args.lease)
                                                    or 0) or _default_lease(),
-        perf=getattr(args, "perf", None))
+        perf=getattr(args, "perf", None),
+        jump=bool(getattr(args, "jump", False)))
 
 
 def _default_lease() -> int:
@@ -172,9 +187,21 @@ def _cancel(claim_id: str, session: str) -> None:
         print(f"(could not cancel booking {claim_id}: {e})", file=sys.stderr)
 
 
+def _say_postponed(out) -> None:
+    """After a ``--jump`` grant: who it postponed."""
+    from claude_hooks.resources.store import when
+    for w, was, then in out.postponed:
+        print(f"  POSTPONED {w.id}: {w.label()} of {w.owner} — expected "
+              f"start {when(then)} (was {when(was)}); its waiter is told",
+              flush=True)
+
+
 def _say_waiting(out) -> None:
+    from claude_hooks.resources.store import when
+    start = (f", expected start {when(out.starts_at)}"
+             if out.starts_at is not None else "")
     print(f"QUEUED {out.claim.id} at position {out.position}: "
-          f"{out.claim.label()}", flush=True)
+          f"{out.claim.label()}{start}", flush=True)
     if out.block:
         print(f"  waiting: {out.block.describe()}", flush=True)
     if out.self_blocked:
@@ -186,6 +213,7 @@ def cmd_acquire(args) -> int:
     out = _request(args)
     if out.granted:
         print(_granted_line(out.claim, out.reused))
+        _say_postponed(out)
         return 0
     if args.queue:
         _say_waiting(out)
@@ -222,6 +250,17 @@ def _wait_on(claim_id: str, session: str, timeout_s: float, keep: bool,
             return True
         return False
 
+    def on_postponed(out, was, detail) -> bool:
+        from claude_hooks.resources.store import when
+        print(f"POSTPONED {claim_id}: expected start now "
+              f"{when(out.starts_at)} (was {when(was)})"
+              + (f" — {detail}" if detail else "")
+              + f"; booking kept at position {out.position}", flush=True)
+        if wake_on_extend:
+            woken.append(out)
+            return True
+        return False
+
     def on_signal(signum, _frame):
         stop.set()
         raise KeyboardInterrupt
@@ -234,7 +273,7 @@ def _wait_on(claim_id: str, session: str, timeout_s: float, keep: bool,
     try:
         out = st.wait(claim_id, timeout_s=timeout_s or None,
                       on_update=_say_waiting, on_extended=on_extended,
-                      stop=stop)
+                      on_postponed=on_postponed, stop=stop)
     except KeyboardInterrupt:
         if not keep:
             _cancel(claim_id, session)
@@ -279,6 +318,7 @@ def cmd_wait(args) -> int:
     out = _request(args)
     if out.granted:
         print(_granted_line(out.claim, out.reused))
+        _say_postponed(out)
         return 0
     _say_waiting(out)
     return _wait_on(out.claim.id, out.claim.session_id, timeout, args.keep,
@@ -453,7 +493,9 @@ def cmd_extend(args) -> int:
     st = _store()
     if args.claim:
         done, refused = st.extend(args.claim, session_id=session, ttl_s=ttl,
-                                  by_s=by, force=args.force, **proc)
+                                  by_s=by, force=args.force,
+                                  jump=getattr(args, "jump", False),
+                                  **proc)
     elif args.all or args.specs:
         if not session and not proc:
             print("extend: no session here (CLAUDE_CODE_SESSION_ID); use "
@@ -461,7 +503,8 @@ def cmd_extend(args) -> int:
             return 2
         names = [model.parse_item(sp).resource for sp in args.specs]
         done, refused = st.extend(session_id=session, resources=names,
-                                  ttl_s=ttl, by_s=by, **proc)
+                                  ttl_s=ttl, by_s=by,
+                                  jump=getattr(args, "jump", False), **proc)
     else:
         print("extend: name resources, --claim ID or --all", file=sys.stderr)
         return 2
@@ -532,6 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="tie the claim to this process (a detached "
                             "job) instead of the session")
         _perf_opts(p)
+        _jump_opt(p)
 
     p = sub.add_parser("status", help="who holds what, who waits")
     p.add_argument("--json", action="store_true")
@@ -556,8 +600,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep", action="store_true",
                    help="keep the booking on timeout / interrupt")
     p.add_argument("--no-wake", action="store_true",
-                   help="keep waiting when the claim ahead is extended "
-                        "(default: exit 4 to tell the session, booking kept)")
+                   help="keep waiting when the claim ahead is extended or "
+                        "the booking is postponed (default: exit 4 to tell "
+                        "the session, booking kept)")
     p.set_defaults(fn=cmd_wait)
 
     p = sub.add_parser("run", help="claim, run a command, release")
@@ -567,6 +612,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lease", default="")
     p.add_argument("--timeout", default="", help="give up waiting after")
     _perf_opts(p)
+    _jump_opt(p)
     p.set_defaults(fn=cmd_run, command=[])
 
     p = sub.add_parser("release", help="release claims")
@@ -617,6 +663,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="end it this much after its current end")
     p.add_argument("--force", action="store_true",
                    help="extend another session's claim (logged)")
+    p.add_argument("--jump", action="store_true",
+                   help="extend even past a queued claim's expected start, "
+                        "postponing it (its waiter is told); without it a "
+                        "claim that went ahead of the queue is capped there")
     p.set_defaults(fn=cmd_extend)
 
     p = sub.add_parser("define", help="give a resource a capacity / text")
