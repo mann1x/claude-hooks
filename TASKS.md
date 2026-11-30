@@ -2,11 +2,10 @@
 
 # Tasks — claude-hooks
 
-2 active · 2 ready · prefix `ch`
+1 active · 2 ready · prefix `ch`
 
-## Active (2)
+## Active (1)
 
-- [ch-29](.claude-hooks/tasks/ch-29.md) **H** `episodic` Episodic search dead 26 days: model cache in node_modules + SessionEnd sync dies in the daemon sandbox — 22h
 - [ch-9](.claude-hooks/tasks/ch-9.md) `consultants.sandbox` Council E — sandbox launcher, lane worktrees/snapshots, shell tool (off by default) — 14d
 
 ## Ready (2)
@@ -18,12 +17,13 @@
 
 - `docs/PLAN-council-cerebriline.md`: [ch-9](.claude-hooks/tasks/ch-9.md)
 
-## Recently closed (15 of 29)
+## Recently closed (15 of 30)
 
-- [ch-32](.claude-hooks/tasks/archive/ch-32.md) `claudemem.embedder` Move claudemem embeddings off the solidpc 3090 to a CPU embedder, then rebuild every claudemem index — 1m
-- [ch-33](.claude-hooks/tasks/archive/ch-33.md) **H** `embedder.llamafile` Embedder upgrade: opencoti-llamafile c14 r19 (CPU + Vulkan) with qwen3-embedding-0.6b, backend chosen by claude-hooks — 1h
-- [ch-30](.claude-hooks/tasks/archive/ch-30.md) **H** `episodic` Episodic search quality: clean inputs, chunking, BM25 hybrid, better embedder — rebuild the index — 9h
-- [ch-31](.claude-hooks/tasks/archive/ch-31.md) **H** `consultants.wait` Council caller is woken on attention (waiter exit 10 + engine inbox push); resource claims state perf sensitivity — 10h
+- [ch-29](.claude-hooks/tasks/archive/ch-29.md) **H** `episodic` Episodic search dead 26 days: model cache in node_modules + SessionEnd sync dies in the daemon sandbox — 1m
+- [ch-32](.claude-hooks/tasks/archive/ch-32.md) `claudemem.embedder` Move claudemem embeddings off the solidpc 3090 to a CPU embedder, then rebuild every claudemem index — 1h
+- [ch-33](.claude-hooks/tasks/archive/ch-33.md) **H** `embedder.llamafile` Embedder upgrade: opencoti-llamafile c14 r19 (CPU + Vulkan) with qwen3-embedding-0.6b, backend chosen by claude-hooks — 2h
+- [ch-30](.claude-hooks/tasks/archive/ch-30.md) **H** `episodic` Episodic search quality: clean inputs, chunking, BM25 hybrid, better embedder — rebuild the index — 11h
+- [ch-31](.claude-hooks/tasks/archive/ch-31.md) **H** `consultants.wait` Council caller is woken on attention (waiter exit 10 + engine inbox push); resource claims state perf sensitivity — 11h
 - [ch-28](.claude-hooks/tasks/archive/ch-28.md) **H** `tasks.graph` Task graph from beads: one canonical root per project, cross-project depends, typed links, gates, unblock doorbell, graph views — 6d
 - [ch-27](.claude-hooks/tasks/archive/ch-27.md) **H** `consultants.directives` Binding injects: audit silently passes a multi-directive doc; bound the audit call — 27d
 - [ch-13](.claude-hooks/tasks/archive/ch-13.md) **H** `consultants.memory` Council memory — findings ledger (M1-M2), comment at cited lines (M3), critic shell (M4), cross-examination (M5) — 31d
@@ -34,4 +34,3 @@
 - [ch-12](.claude-hooks/tasks/archive/ch-12.md) `consultants.decision` Council H6 — decision models re-benched on real councils; confidence mapping per server open — 33d
 - [ch-15](.claude-hooks/tasks/archive/ch-15.md) **H** `consultants.providers` Ollama Cloud direct (https://ollama.com, no local Ollama) for consultants / get-advice / caliber — 33d
 - [ch-19](.claude-hooks/tasks/archive/ch-19.md) **H** `resources` Resources: extend a held claim's expiry, wake waiters on extension, and make booking behind a held claim always queue — 33d
-- [ch-22](.claude-hooks/tasks/archive/ch-22.md) `consultants.polykv` PolyKV F4: quality A/B of the shared layout (role text last) vs as-built — 33d
