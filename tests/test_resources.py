@@ -107,6 +107,101 @@ class TestDecide:
         assert not model.covers(quiet, [parse_item("bs2/gpu0:s")])
 
 
+class TestBackfill:
+    """A later claim goes ahead of an earlier waiter only when it is sure
+    to be gone before that waiter could start (2026-11-30: a 2-minute
+    build sat behind a quiet request that was itself waiting on a shared
+    holder)."""
+    NOW = 1_000_000.0
+
+    def W(self, seq, *specs, ttl=0, end=None, state="waiting", session=None):
+        c = C(seq, *specs, state=state, session=session or f"s{seq}")
+        c.ttl_s = ttl
+        if end is not None:
+            c.extra["end"] = end
+        return c
+
+    def decide(self, held, waiting, cap=None):
+        return [c.seq for c in decide(held, waiting, cap or {}, now=self.NOW,
+                                      end_of=lambda c: c.extra.get("end"))]
+
+    def test_a_short_shared_claim_passes_a_quiet_waiter_blocked_by_a_holder(self):
+        romulus = self.W(1, "solidpc:s", state="granted", end=self.NOW + 3600)
+        quiet = self.W(2, "solidpc:q", ttl=7200)
+        build = self.W(3, "solidpc:s", ttl=600)
+        assert self.decide([romulus], [quiet, build]) == [3]
+
+    def test_one_that_would_outlast_the_holder_waits(self):
+        romulus = self.W(1, "solidpc:s", state="granted", end=self.NOW + 3600)
+        quiet = self.W(2, "solidpc:q")
+        build = self.W(3, "solidpc:s", ttl=3601)
+        assert self.decide([romulus], [quiet, build]) == []
+
+    def test_no_ttl_keeps_strict_fifo(self):
+        romulus = self.W(1, "solidpc:s", state="granted", end=self.NOW + 3600)
+        assert self.decide([romulus], [self.W(2, "solidpc:q"),
+                                       self.W(3, "solidpc:s")]) == []
+
+    def test_a_holder_with_no_end_lets_any_ttl_pass_but_not_an_unlimited_one(self):
+        romulus = self.W(1, "solidpc:s", state="granted")
+        quiet = self.W(2, "solidpc:q")
+        assert self.decide([romulus], [quiet, self.W(3, "solidpc:s",
+                                                     ttl=86400)]) == [3]
+        assert self.decide([romulus], [quiet, self.W(3, "solidpc:s")]) == []
+
+    def test_strict_fifo_without_now(self):
+        romulus = self.W(1, "solidpc:s", state="granted", end=self.NOW + 3600)
+        w = [self.W(2, "solidpc:q"), self.W(3, "solidpc:s", ttl=60)]
+        assert decide([romulus], w, {}) == []
+
+    def test_a_waiter_free_to_start_is_never_passed(self):
+        quiet = self.W(1, "solidpc:q")
+        assert self.decide([], [quiet, self.W(2, "solidpc:s", ttl=60)]) == [1]
+
+    def test_never_past_a_conflicting_holder(self):
+        held = self.W(1, "gpu0:x", state="granted", end=self.NOW + 3600)
+        assert self.decide([held], [self.W(2, "gpu0:s", ttl=60)]) == []
+
+    def test_the_reservation_follows_an_earlier_waiter(self):
+        held = self.W(1, "gpu0:x", state="granted", end=self.NOW + 600)
+        a = self.W(2, "gpu0:x", ttl=3600)          # starts at +600
+        b = self.W(3, "gpu0:x")                    # no earlier than +600
+        c = self.W(4, "gpu0:s", ttl=500)           # gone by +500: passes both
+        assert self.decide([held], [a, b, c]) == []  # gpu0:x is held
+        free = self.W(1, "solidpc:s", state="granted", end=self.NOW + 600)
+        q1 = self.W(2, "solidpc:q", ttl=3600)
+        q2 = self.W(3, "solidpc:q")
+        assert self.decide([free], [q1, q2, self.W(4, "solidpc:s",
+                                                   ttl=500)]) == [4]
+        assert self.decide([free], [q1, q2, self.W(4, "solidpc:s",
+                                                   ttl=700)]) == []
+
+    def test_capacity_reservation_counts_the_earliest_free_units(self):
+        cap = {"ollama-cloud": 2}
+        h1 = self.W(1, "ollama-cloud:s", state="granted", end=self.NOW + 100)
+        h2 = self.W(2, "ollama-cloud:s", state="granted", end=self.NOW + 5000)
+        big = self.W(3, "ollama-cloud:s:2")         # needs both: +5000
+        assert self.decide([h1, h2], [big, self.W(4, "gpu0:x")], cap) == [4]
+        one = self.W(3, "ollama-cloud:s")           # one unit: +100
+        late = self.W(4, "ollama-cloud:s", ttl=60)
+        # h1 frees a unit at +100; ``late`` is not granted (no unit free now).
+        assert self.decide([h1, h2], [one, late], cap) == []
+
+    def test_why_waiting_says_which_ttl_would_go_ahead(self):
+        romulus = self.W(1, "solidpc:s", state="granted", end=self.NOW + 3600)
+        quiet = self.W(2, "solidpc:q")
+        probe = self.W(9, "solidpc:s")
+        b = model.why_waiting(probe, [romulus], [quiet], {}, now=self.NOW,
+                              end_of=lambda c: c.extra.get("end"))
+        assert b.kind == "queue" and b.ttl_limit_s == 3600
+        assert "--ttl 60m or less would be granted now" in b.describe()
+        b = model.why_waiting(probe, [self.W(1, "solidpc:s", state="granted")],
+                              [quiet], {}, now=self.NOW,
+                              end_of=lambda c: c.extra.get("end"))
+        assert "any --ttl" in b.describe()
+        assert model.why_waiting(probe, [romulus], [quiet], {}).ttl_limit_s is None
+
+
 # ─── store (SQLite) ─────────────────────────────────────────────────────
 
 class Clock:
@@ -663,3 +758,32 @@ class TestPostgresLive:
         assert got["out"] is not None and not got["out"].granted
         # The NOTIFY, not the 15 s poll.
         assert got["s"] < 5
+
+
+class TestBackfillStore:
+    def test_the_screenshot_case_and_an_extension_capped_at_the_reservation(
+            self, db):
+        clock = Clock()
+        st = mk(db, clock=clock)
+        assert st.request(items("solidpc:s"), owner("romulus"),
+                          ttl_s=3600).granted
+        q = st.request(items("solidpc:q"), owner("xollama", pid=4242))
+        assert not q.granted
+        waiting = st.request(items("solidpc:s"), owner("ollama"))
+        assert not waiting.granted
+        assert "--ttl 60m or less" in waiting.block.describe()
+        st.release(session_id="ollama")
+        build = st.request(items("solidpc:s"), owner("ollama"), ttl_s=600)
+        assert build.granted
+        done, refused = st.extend(session_id="ollama", ttl_s=7200)
+        (c, _), = done
+        assert not refused
+        assert parse_iso(c.expires_at) == clock.t + 3600   # romulus's end
+        assert "capped at" in c.extra["extend_capped"]
+        done, refused = st.extend(session_id="ollama", by_s=60)
+        assert not done and [r.id for r in refused] == [c.id]
+        # Romulus leaves: the quiet claim still waits for the build.
+        st.release(session_id="romulus")
+        assert not st.get(q.claim.id).granted
+        clock.t += 3601
+        assert st.get(q.claim.id).granted

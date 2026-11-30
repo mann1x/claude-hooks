@@ -72,7 +72,10 @@ HOWTO = ("Resources: before using a shared host, GPU, pod or the cloud "
          "mail needed. Say whether timing matters: `perf: true` / `--perf` "
          "for a measurement (others keep load off), `perf: false` / "
          "`--no-perf` for a rebuild or long job (others may copy files or "
-         "do light work beside it); quiet is always a measurement.")
+         "do light work beside it); quiet is always a measurement. Give "
+         "a `ttl`: a claim queued only behind another waiter goes ahead "
+         "when it will be done before that one could start (`check` "
+         "names the longest TTL that would).")
 
 
 def session_block(*, event: dict, config: Optional[dict] = None) -> str:

@@ -9,10 +9,17 @@ and answers with the exact background command (``claude-hooks-res wait
 from __future__ import annotations
 
 import logging
+import time
 from typing import Optional
 
 from claude_hooks.resources import model
 from claude_hooks.resources.model import Claim, SpecError
+
+
+def _end_of(c: Claim):
+    """A granted claim's end (``ResourceStore.end_of``, imported late)."""
+    from claude_hooks.resources.store import ResourceStore
+    return ResourceStore.end_of(c)
 
 log = logging.getLogger("claude_hooks.resources.tools")
 
@@ -243,11 +250,15 @@ class ResourceTools:
                                       **_proc_of(owner))
             lines = [(f"EXTENDED {c.id}: {c.label()} until "
                       f"{c.expires_at[:19].replace('T', ' ')} UTC (was "
-                      f"{was[:19].replace('T', ' ') or 'no end'})")
+                      f"{was[:19].replace('T', ' ') or 'no end'})"
+                      + (f" — {c.extra['extend_capped']}"
+                         if c.extra.get("extend_capped") else ""))
                      if c.state == "granted" else
                      f"EXTENDED {c.id}: {c.label()} for {c.ttl_s // 60} min "
                      f"once granted" for c, was in done]
-            lines += [f"REFUSED {c.id}: held by {c.owner}, not this session"
+            lines += [f"REFUSED {c.id}: {c.extra['extend_capped']}"
+                      if c.extra.get("extend_capped") else
+                      f"REFUSED {c.id}: held by {c.owner}, not this session"
                       for c in refused]
             return "\n".join(lines) or ("Nothing to extend: no claim of this "
                                         "session that would end later.")
@@ -258,7 +269,8 @@ class ResourceTools:
             probe = Claim(id="?", seq=1 << 62, items=items)
             b = model.why_waiting(probe, [o.claim for o in outs if o.granted],
                                   [o.claim for o in outs if not o.granted],
-                                  capacity)
+                                  capacity, now=time.time(),
+                                  end_of=_end_of)
             return (f"FREE: {probe.label()}" if b is None
                     else f"BUSY: {b.describe()}")
         if name == "resource-define":

@@ -74,6 +74,33 @@ half-held claims, and no two sessions each holding what the other needs.
 The queue is first come, first served: a claim is granted only when it
 conflicts neither with what is held nor with an earlier claim still
 waiting, so a stream of small shared claims cannot starve an exclusive one.
+
+**Backfill.** The one exception never delays anyone in the queue. A later
+claim goes ahead of an earlier waiter when that waiter cannot start yet
+anyway and the later claim will be gone before it could. Each waiter's
+*reservation* is the earliest moment it could start: the latest end among
+the holders it conflicts with, when enough capacity frees up, and no
+earlier than any earlier waiter in its way. A holder with no TTL never
+ends. A claim that conflicts with nothing held and whose TTL, counted from
+now, ends by the reservation of every earlier waiter it would be in the
+way of is granted at once. So **give claims a `--ttl`**: without one a
+claim never backfills. The case behind it (2026-11-30): a 2-minute
+`solidpc:shared` build sat behind xOllama's queued `solidpc:quiet`, which
+was itself waiting for RomulusAI's `solidpc:shared` to end hours later.
+The waiting line says how short a TTL would get in:
+
+```
+waiting: solidpc:shared conflicts with solidpc:quiet queued before you by
+xollama@solidpc — …; a claim with --ttl 176m or less would be granted now
+without delaying it
+```
+
+`claude-hooks-res check` (and MCP `resource-check`) print the same. A
+claim granted this way cannot be extended past that reservation:
+`extend` caps it there and says so (`REFUSED … capped at …` when there is
+nothing left to add). A waiter can still start later than its reservation
+when a holder leaves early and a backfilled claim is still running, but
+never later than the reservation itself.
 Asking again for what the session already holds is not a second claim:
 `acquire` answers `ALREADY HELD` with the existing one (exit 0). A second
 *job* of the same session — a `run` wrapper or a `--follow-pid` claim,

@@ -40,10 +40,17 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import Optional
 
 from claude_hooks.resources import model
 from claude_hooks.resources.model import Claim, SpecError
+
+
+def _end_of(c: Claim):
+    """A granted claim's end (``ResourceStore.end_of``, imported late)."""
+    from claude_hooks.resources.store import ResourceStore
+    return ResourceStore.end_of(c)
 
 _DUR = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.I)
 
@@ -393,7 +400,8 @@ def cmd_check(args) -> int:
     probe = Claim(id="?", seq=1 << 62, items=items)
     granted = [o.claim for o in outs if o.granted]
     waiting = [o.claim for o in outs if not o.granted]
-    b = model.why_waiting(probe, granted, waiting, capacity)
+    b = model.why_waiting(probe, granted, waiting, capacity,
+                          now=time.time(), end_of=_end_of)
     if b is None:
         print(f"FREE: {probe.label()}")
         return 0
@@ -459,12 +467,17 @@ def cmd_extend(args) -> int:
         return 2
     for c, was in done:
         if c.state == "granted":
+            cap = c.extra.get("extend_capped")
             print(f"EXTENDED {c.id}: {c.label()} until {_end(c.expires_at)} "
-                  f"(was {_end(was)})")
+                  f"(was {_end(was)})" + (f" — {cap}" if cap else ""))
         else:
             print(f"EXTENDED {c.id}: {c.label()} for {c.ttl_s // 60} min once "
                   f"granted (still queued)")
     for c in refused:
+        if c.extra.get("extend_capped"):
+            print(f"REFUSED {c.id}: {c.extra['extend_capped']}",
+                  file=sys.stderr)
+            continue
         print(f"REFUSED {c.id}: held by {c.owner}, not this session — "
               f"--force to extend it", file=sys.stderr)
     if not done and not refused:

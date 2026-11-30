@@ -16,6 +16,18 @@ release with the auto-generated source archive
 
 ## [Unreleased]
 
+### Changed
+- **Resource claims backfill.** A claim queued only behind another
+  waiter is granted when it will be gone before that waiter could start
+  — the latest end among the holders the waiter is blocked by (a holder
+  with no TTL never ends). Strict FIFO made a 2-minute `solidpc:shared`
+  build wait behind a queued `solidpc:quiet` that was itself waiting
+  hours for another shared holder. Only a claim with a `--ttl` can go
+  ahead, and it cannot be extended past the reservation it went ahead of
+  (`extend` caps it and says so); a waiting claim, `check` and
+  `resource-check` now name the longest TTL that would be granted now.
+  See `docs/resources.md` "Backfill".
+
 ## [2.1.0] — 2026-11-27
 
 ### Added

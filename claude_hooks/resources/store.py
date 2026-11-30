@@ -326,6 +326,15 @@ class ResourceStore:
 
     # ─── liveness + decisions ────────────────────────────────────────
 
+    @staticmethod
+    def end_of(c: Claim) -> Optional[float]:
+        """When a granted claim ends by its TTL, or None (no end)."""
+        exp = parse_iso(c.expires_at)
+        if exp is None and c.ttl_s > 0 and c.state == "granted":
+            granted = parse_iso(c.granted_at)
+            exp = granted + c.ttl_s if granted is not None else None
+        return exp
+
     def ended(self, c: Claim, now: float) -> Optional[str]:
         """Why claim ``c`` no longer stands, or None."""
         exp = parse_iso(c.expires_at)
@@ -365,7 +374,8 @@ class ResourceStore:
         granted = [c for c in live if c.state == "granted"]
         waiting = [c for c in live if c.state == "waiting"]
         now_iso = self._now_iso()
-        for c in model.decide(granted, waiting, capacity):
+        for c in model.decide(granted, waiting, capacity, now=now,
+                              end_of=self.end_of):
             # The TTL bounds the hold, so it starts here, not at the request.
             exp = (iso(datetime.fromtimestamp(now + c.ttl_s, timezone.utc))
                    if c.ttl_s > 0 else c.expires_at)
@@ -455,7 +465,8 @@ class ResourceStore:
         waiting = [x for x in live if x.state == "waiting"]
         pos = 1 + sum(1 for w in waiting if w.seq < c.seq)
         return Outcome(c, False, block=model.why_waiting(
-            c, granted, waiting, capacity), position=pos)
+            c, granted, waiting, capacity, now=self._clock(),
+            end_of=self.end_of), position=pos)
 
     def get(self, claim_id: str) -> Optional[Outcome]:
         """Settle, then where ``claim_id`` stands; None once it is gone."""
@@ -584,7 +595,7 @@ class ResourceStore:
         names = {model.normalize(r) for r in (resources or ())}
 
         def go(cur):
-            live, _, _ = self._settle(cur)
+            live, capacity, _ = self._settle(cur)
             now = self._clock()
             done, refused = [], []
             for c in live:
@@ -621,7 +632,19 @@ class ResourceStore:
                     continue                 # no end: nothing to extend
                 end = max(current, now + ttl_s if ttl_s > 0 else 0,
                           current + by_s if by_s > 0 else 0)
+                # A claim that went ahead of an earlier waiter (backfill)
+                # stays gone by that waiter's reservation.
+                limit = model.extend_limit(c, live, capacity, now=now,
+                                           end_of=self.end_of)
+                capped = limit is not None and end > limit
+                if capped:
+                    end = limit
+                    c.extra["extend_capped"] = (
+                        f"capped at {iso(datetime.fromtimestamp(limit, timezone.utc))[:19].replace('T', ' ')}"
+                        " UTC: it went ahead of a queued claim on that promise")
                 if end <= current:
+                    if capped:
+                        refused.append(c)
                     continue
                 exp = iso(datetime.fromtimestamp(end, timezone.utc))
                 granted = parse_iso(c.granted_at) or now
@@ -631,7 +654,9 @@ class ResourceStore:
                 c.expires_at, c.ttl_s = exp, int(end - granted)
                 self._event(cur, c, "extended",
                             f"until {exp[:19].replace('T', ' ')} (was "
-                            f"{was[:19].replace('T', ' ')})")
+                            f"{was[:19].replace('T', ' ')})"
+                            + (f", {c.extra['extend_capped']}" if capped
+                               else ""))
                 done.append((c, was))
             if done:
                 self._notify(cur, "extended")
