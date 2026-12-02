@@ -2742,9 +2742,7 @@ def _reconcile_consultants_service_mode(
                 .setdefault("smart_start", {}))
     smart["enabled"] = (toml_mode == "smart-start")
     try:
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n",
-                            encoding="utf-8")
+        save_config(cfg, cfg_path)          # owner-only, atomic
     except OSError as e:
         print(f"    [warn] could not write the service-mode mirror to "
               f"{cfg_path}: {e}")
@@ -6678,9 +6676,7 @@ def _install_consultants(cfg: dict, cfg_path: Path, *,
                        .setdefault("consultants", {})))
     smart = consultants_cfg.setdefault("smart_start", {})
     smart["enabled"] = (service_mode == "smart-start")
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n",
-                        encoding="utf-8")
+    save_config(cfg, cfg_path)              # owner-only, atomic
     print(f"    Service mode: {service_mode}")
 
     # #223 (2026-05-19): mirror the chosen service mode to

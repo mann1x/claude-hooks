@@ -102,6 +102,26 @@ class TestConfig(unittest.TestCase):
 class TestConfigWriteAuditLog(unittest.TestCase):
     """save_config writes a one-line audit entry to the write log."""
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX modes")
+    def test_save_writes_owner_only_even_over_a_world_readable_file(self):
+        """The config holds the DSN password: every save leaves it 0600,
+        including over a 0644 copy, and under the usual umask 022 (a plain
+        open() there gave 0644 and undid the owner's chmod, 2026-12-02)."""
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "claude-hooks.json"
+            path.write_text("{}\n")
+            os.chmod(path, 0o644)
+            old = os.umask(0o022)
+            try:
+                save_config({"version": 2, "x": "—"}, path)
+            finally:
+                os.umask(old)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(path.read_text())["x"], "—")
+            self.assertEqual(sorted(p.name for p in Path(td).iterdir()),
+                             ["claude-hooks.json"])     # no temp left
+
     def test_save_config_appends_audit_line(self):
         """A successful save_config() produces exactly one audit line
         with the expected tab-delimited fields."""

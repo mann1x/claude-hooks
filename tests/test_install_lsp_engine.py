@@ -863,6 +863,8 @@ class TestMainWiring:
         only loosely, but we want the LSP knob set before the cfg
         save below)."""
         src = (REPO / "install.py").read_text(encoding="utf-8")
+        # Order inside main(): other functions call save_config too.
+        src = src[src.index("\ndef main("):]
         i_proxy = src.find("_setup_proxy_orchestrator(\n        cfg,")
         i_lsp = src.find("_setup_lsp_engine(\n        cfg,")
         i_save = src.find("save_config(cfg, cfg_path)")

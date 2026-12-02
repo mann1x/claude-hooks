@@ -790,12 +790,19 @@ def save_config(cfg: dict, path: Optional[Path] = None) -> Path:
     config and would leak otherwise; metadata only.
     """
     cfg_path = path or default_config_path()
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cfg_path.with_suffix(cfg_path.suffix + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp, cfg_path)
+    # The config holds the pgvector DSN password and other secrets, so it
+    # is written owner-only: write_text_atomic makes its temp file with
+    # mkstemp (0600 whatever the umask) and replaces the config with it.
+    # A plain open() under umask 022 left every save 0644 and undid any
+    # chmod 600 the owner made (2026-12-02).
+    from claude_hooks._atomic import write_text_atomic
+    write_text_atomic(cfg_path,
+                      json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    if os.name != "nt":
+        try:
+            os.chmod(cfg_path, 0o600)
+        except OSError:
+            pass
 
     # v1.10.2: write-audit log. Soft-fail — never propagates errors.
     try:
