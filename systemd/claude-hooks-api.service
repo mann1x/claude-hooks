@@ -1,0 +1,32 @@
+[Unit]
+Description=claude-hooks-api — resources (and mail) over HTTPS for Cerebriline hubs
+Documentation=https://github.com/mann1x/claude-hooks/blob/main/docs/netapi.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# install.py substitutes __REPO_PATH__ and __HOME__ on install, and writes
+# this unit only on the host whose config has netapi.enabled (one per mesh).
+User=root
+WorkingDirectory=__REPO_PATH__
+Environment=CLAUDE_HOOKS_REPO=__REPO_PATH__
+ExecStart=__REPO_PATH__/bin/claude-hooks-api serve
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=10s
+SendSIGKILL=yes
+
+# Hardening — it listens on the LAN (netapi.bind, port 38097), keeps its
+# pairing file and certificate in __HOME__/.claude/claude-hooks-api and
+# talks to the resource store (Postgres over the network, or a file under
+# __HOME__/.claude).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=__HOME__/.claude
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

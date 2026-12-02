@@ -255,3 +255,15 @@ claude_hooks_resources`; waiters `LISTEN` on it, so a release wakes them
 within one round trip (measured ~30 ms). Without Postgres, waiters poll
 every 0.5 s. `scripts/verify_deploy.py` (`check_resources`) reads the
 store and says which kind it is.
+
+`resource_meta` holds the manager's id (`manager_id`, made once), which
+the network API reports so a mesh keeps exactly one manager.
+
+## From other machines: the network API
+
+Hosts without claude-hooks (Cerebriline hubs and their unattended agents)
+reach the same manager over HTTPS through `claude-hooks-api`: password
+pairing, per-hub tokens, a `forecast` that says whether a claim would be
+granted now and when it would start, claims that live by a renewed lease,
+and a long-poll `wait`. Reference: [`netapi.md`](netapi.md); how agents
+should use it: [`agents-api-guide.md`](agents-api-guide.md).

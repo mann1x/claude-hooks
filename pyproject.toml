@@ -55,6 +55,9 @@ clustering = ["python-louvain>=0.16", "networkx>=3.0"]
 # MCP server exposing code_graph features as callable tools.
 # Wire into Claude Code via ``~/.claude.json``'s ``mcpServers``.
 mcp-server = ["mcp[cli]>=1.0"]
+# claude-hooks-api's certificate (docs/netapi.md). Without it the
+# server makes the certificate with the openssl command instead.
+netapi = ["cryptography>=41"]
 
 # Explicit package discovery — the repo root has several non-package
 # top-level directories (``bench/``, ``vendor/``, ``docker/``,

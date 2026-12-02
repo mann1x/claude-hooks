@@ -1,0 +1,19 @@
+#!/usr/bin/env sh
+# claude-hooks-api — the network API for Cerebriline hubs (resources, mail)
+# and its pairing.
+# A service (systemd unit claude-hooks-api) on one host per mesh; the
+# shared resolver puts the repo on PYTHONPATH.
+#
+# See docs/netapi.md for the full reference.
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$HERE/.." && pwd)"
+
+. "$HERE/_resolve_python.sh"
+
+if [ -z "$PY" ]; then
+    echo "claude-hooks-api: no python found" >&2
+    exit 1
+fi
+
+exec "$PY" -m claude_hooks.netapi.cli "$@"

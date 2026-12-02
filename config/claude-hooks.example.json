@@ -475,5 +475,17 @@
   "model_sampling": {
     "_comment": "Your overrides for the shipped sampling templates in config/model-sampling.json. Same pattern keys merge field by field; a new pattern adds a template; null on a field drops it (provider default), null on a pattern disables it. Example: {\"glm-5.3*\": {\"top_p\": 0.95}, \"gemma4*\": null}",
     "templates": {}
+  },
+  "netapi": {
+    "_doc": [
+      "claude-hooks-api: the resource manager (and mailbox) over HTTPS for Cerebriline hub agents. Enable it on ONE host per mesh (the one that reaches the store), then set the pairing password with `claude-hooks-api pairing set`. docs/netapi.md."
+    ],
+    "enabled": false,
+    "bind": "0.0.0.0",
+    "port": 38097,
+    "tls": true,
+    "default_lease_s": 300,
+    "max_wait_s": 60,
+    "san": []
   }
 }

@@ -2,16 +2,16 @@
 
 # Tasks — claude-hooks
 
-1 active · 3 ready · prefix `ch`
+2 active · 2 ready · prefix `ch`
 
-## Active (1)
+## Active (2)
 
 - [ch-9](.claude-hooks/tasks/ch-9.md) `consultants.sandbox` Council E — sandbox launcher, lane worktrees/snapshots, shell tool (off by default) — 19d
+- [ch-34](.claude-hooks/tasks/ch-34.md) `netapi` R1+M1: claude-hooks network API (resources + mail) with password pairing for Cerebriline hub agents — 1m
 
-## Ready (3)
+## Ready (2)
 
 - [ch-26](.claude-hooks/tasks/ch-26.md) **L** `mailbox.identity` ch-18 follow-up: run the durable-alias check from a linked cloud thread (osync@cloud) when the owner is back on pandorum — 37d
-- [ch-34](.claude-hooks/tasks/ch-34.md) `netapi` R1+M1: claude-hooks network API (resources + mail) with password pairing for Cerebriline hub agents — 1m
 - [ch-23](.claude-hooks/tasks/ch-23.md) **L** `consultants.polykv` PolyKV: re-run arms A/B at ~655k cells once opencoti c14 (op-296 KV spill to host RAM) ships — 12d
 
 ## By plan

@@ -951,6 +951,60 @@ def check_resources(r: Results) -> None:
           f"{len(defs)} defined")
 
 
+def check_netapi(r: Results) -> None:
+    """On the host serving ``claude-hooks-api`` (``netapi.enabled``): it
+    answers /v1/health over its own pinned certificate and runs this
+    checkout's version. Elsewhere nothing to check."""
+    try:
+        from claude_hooks.netapi import cli as netapi_cli
+        from claude_hooks.netapi import certs
+        from claude_hooks.netapi.pairing import Pairing, state_dir
+        cfg = netapi_cli.settings()
+    except Exception as e:
+        r.add(WARN, "netapi", f"config unavailable: {type(e).__name__}")
+        return
+    if not cfg.get("enabled"):
+        return
+    print("netapi")
+    import json as _json
+    import ssl
+    import urllib.request
+    directory = state_dir()
+    host = ("localhost" if cfg["bind"] in ("0.0.0.0", "::", "")
+            else cfg["bind"])
+    url = (f"{'https' if cfg['tls'] else 'http'}://{host}:{cfg['port']}"
+           "/v1/health")
+    ctx = None
+    if cfg["tls"]:
+        crt = certs.cert_paths(directory)[0]
+        if not crt.is_file():
+            r.add(FAIL, "claude-hooks-api", f"no certificate in {directory} "
+                  "(the service has never started)")
+            return
+        ctx = certs.client_context(crt.read_text(encoding="ascii"))
+    try:
+        with urllib.request.urlopen(url, timeout=5, context=ctx) as resp:
+            data = _json.loads(resp.read())
+    except (OSError, ssl.SSLError, ValueError) as e:
+        r.add(FAIL, "claude-hooks-api", f"not answering at {url}: {e}")
+        return
+    from claude_hooks import __version__
+    running = data.get("version")
+    r.add(PASS if running == __version__ else FAIL, "claude-hooks-api",
+          f"{url}: v{running}" + ("" if running == __version__ else
+                                  f" (this checkout is v{__version__}: "
+                                  "restart claude-hooks-api)")
+          + f", manager {str(data.get('manager_id'))[:8]}")
+    p = Pairing(directory / "pairing.json")
+    if not p.configured:
+        r.add(WARN, "netapi pairing", "no pairing password set: hubs cannot "
+              "pair (claude-hooks-api pairing set)")
+    else:
+        r.add(PASS, "netapi pairing",
+              f"{'open' if p.open else 'closed'}, {len(p.hubs())} hub(s) "
+              "paired")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--store", action="store_true", help="store checks only")
@@ -979,6 +1033,7 @@ def main() -> int:
         check_secret_gate(r)
         check_tasks(r)
         check_resources(r)
+        check_netapi(r)
         check_store(r)
 
     failed = r.failed

@@ -1314,6 +1314,64 @@ def _install_pgvector_mcp_systemd(
         print(f"  [!!] enable failed:\n{rc.stderr.strip()[-300:]}")
 
 
+_NETAPI_UNIT = "claude-hooks-api.service"
+
+
+def _install_netapi_systemd(
+    cfg: dict, *, non_interactive: bool, dry_run: bool,
+) -> None:
+    """Install ``claude-hooks-api`` (resources and mail over HTTPS for
+    Cerebriline hubs, ch-34) on the one host whose config sets
+    ``netapi.enabled`` — there is one per mesh. Linux-only; idempotent
+    (an installed unit is left alone; deploy restarts it). The pairing
+    password is never asked here: the owner sets it with
+    ``claude-hooks-api pairing set``, which this step names."""
+    if os.name == "nt":
+        return
+    if not Path("/etc/systemd/system").is_dir():
+        return
+    netapi = cfg.get("netapi") or {}
+    if not netapi.get("enabled", False):
+        return
+    src = HERE / "systemd" / _NETAPI_UNIT
+    dest = Path("/etc/systemd/system") / _NETAPI_UNIT
+    if dest.exists():
+        return
+    print("\n==> claude-hooks-api systemd unit (network API for Cerebriline hubs)")
+    if not src.exists():
+        print(f"  [!!] {src} missing -- skipping")
+        return
+    port = netapi.get("port", 38097)
+    print(f"  Will install to {dest}: HTTPS on "
+          f"{netapi.get('bind', '0.0.0.0')}:{port}")
+    if dry_run:
+        print("  [dry-run] skipping write.")
+        return
+    if not non_interactive:
+        ans = input("  Install claude-hooks-api? [Y/n]: ").strip().lower()
+        if ans not in ("", "y", "yes"):
+            print("  Skipped.")
+            return
+    content = (src.read_text(encoding="utf-8")
+               .replace("__REPO_PATH__", str(HERE.resolve()))
+               .replace("__HOME__", str(Path.home())))
+    try:
+        dest.write_text(content, encoding="utf-8")
+    except OSError as e:
+        print(f"  [!!] Failed to write {dest}: {e}")
+        return
+    print(f"  + wrote {_NETAPI_UNIT}")
+    subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+    rc = subprocess.run(["systemctl", "enable", "--now", _NETAPI_UNIT],
+                        capture_output=True, text=True)
+    if rc.returncode == 0:
+        print(f"  · enabled + started {_NETAPI_UNIT}")
+    else:
+        print(f"  [!!] enable failed:\n{rc.stderr.strip()[-300:]}")
+    print("  Next: set the pairing password hubs will use:\n"
+          f"    {HERE / 'bin' / 'claude-hooks-api'} pairing set")
+
+
 def _install_pgvector_backup_systemd(
     cfg: dict, *, non_interactive: bool, dry_run: bool,
 ) -> None:
@@ -8631,6 +8689,13 @@ def main() -> int:
     # Desktop / any remote MCP client can reach the memory store.
     # Stdio remains the default for local Claude Code sessions.
     _install_pgvector_mcp_systemd(
+        cfg,
+        non_interactive=args.non_interactive,
+        dry_run=args.dry_run,
+    )
+    # claude-hooks-api: resources (and mail) over HTTPS for Cerebriline
+    # hubs, on the one host with netapi.enabled (docs/netapi.md).
+    _install_netapi_systemd(
         cfg,
         non_interactive=args.non_interactive,
         dry_run=args.dry_run,

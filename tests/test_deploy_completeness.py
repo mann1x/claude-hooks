@@ -263,6 +263,47 @@ class TestEveryArtifactClassIsDeployed(unittest.TestCase):
         self.assertIn("check_episodic_embedder(r)", verify)
 
 
+class TestNetApi(unittest.TestCase):
+    """``claude-hooks-api`` (ch-34) is a service on one host per mesh: its
+    unit is a template install.py writes only where ``netapi.enabled``;
+    deploy restarts it like every unit naming the repo (discovered, not
+    listed); verify asks it over its own pinned TLS."""
+
+    def test_the_unit_template_runs_the_shim(self):
+        unit = (REPO / "systemd" / "claude-hooks-api.service").read_text()
+        self.assertIn("__REPO_PATH__/bin/claude-hooks-api serve", unit)
+        self.assertIn("ReadWritePaths=__HOME__/.claude", unit)
+
+    def test_shims_on_both_oses(self):
+        self.assertTrue((REPO / "bin" / "claude-hooks-api").is_file())
+        self.assertTrue((REPO / "bin" / "claude-hooks-api.cmd").is_file())
+        self.assertIn("claude_hooks.netapi.cli",
+                      (REPO / "bin" / "claude-hooks-api").read_text())
+
+    def test_install_writes_the_unit_only_when_enabled(self):
+        src = _src(REPO / "install.py")
+        self.assertIn("def _install_netapi_systemd", src)
+        body = src[src.index("def _install_netapi_systemd"):]
+        body = body[:body.index("\ndef ")]
+        self.assertIn('"netapi"', body)
+        self.assertIn("enabled", body)
+        main = src[src.index("def main"):]
+        self.assertIn("_install_netapi_systemd(", main)
+
+    def test_verify_asks_the_running_server(self):
+        verify = _src(VERIFY)
+        self.assertIn("def check_netapi", verify)
+        main = verify[verify.index("def main"):]
+        self.assertIn("check_netapi(r)", main)
+
+    def test_the_example_config_ships_it_off(self):
+        import json
+        cfg = json.loads((REPO / "config" / "claude-hooks.example.json")
+                         .read_text(encoding="utf-8"))
+        self.assertIs(cfg["netapi"]["enabled"], False)
+        self.assertEqual(cfg["netapi"]["port"], 38097)
+
+
 class TestCouncilSandboxLauncher(unittest.TestCase):
     """``council-sandbox`` (plan E2) is a native binary no pip install
     touches, and the engine runs it as root. The fork's launcher was
