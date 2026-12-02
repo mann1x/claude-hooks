@@ -202,6 +202,93 @@ class TestBackfill:
         assert model.why_waiting(probe, [romulus], [quiet], {}).ttl_limit_s is None
 
 
+class TestForecast:
+    """What an agent would get if it asked now (network API ``forecast``):
+    the facts it decides on — queue, come back or skip (2026-12-02)."""
+    NOW = 1_000_000.0
+    W = TestBackfill.W
+
+    def fc(self, probe, held=(), waiting=(), cap=None):
+        return model.forecast(probe, list(held), list(waiting), cap or {},
+                              now=self.NOW, end_of=lambda c: c.extra.get("end"))
+
+    def probe(self, *specs, ttl=600):
+        p = self.W(0, *specs, ttl=ttl, session="probe")
+        p.id = "probe"
+        return p
+
+    def test_free_is_grantable_now(self):
+        f = self.fc(self.probe("solidpc/gpu0:x"))
+        assert f.grantable and f.start == self.NOW and f.wait_s == 0
+        assert f.bounded and f.queue_ahead == 0
+        assert f.items == [(parse_item("solidpc/gpu0:x"), [])]
+
+    def test_a_holder_with_an_end_gives_the_wait_and_who(self):
+        gpu = self.W(1, "solidpc/gpu0:x", state="granted", end=self.NOW + 3600)
+        f = self.fc(self.probe("solidpc/gpu0:x"), held=[gpu])
+        assert not f.grantable and f.start == self.NOW + 3600
+        assert f.wait_s == 3600 and f.items[0][1] == [gpu]
+        assert f.backfill_ttl_s is None      # a holder: no TTL gets in
+
+    def test_a_holder_with_no_end_is_unbounded_not_long(self):
+        gpu = self.W(1, "solidpc/gpu0:x", state="granted")
+        f = self.fc(self.probe("solidpc/gpu0:x"), held=[gpu])
+        assert not f.bounded and f.wait_s is None
+
+    def test_a_short_claim_backfills_past_a_blocked_waiter(self):
+        romulus = self.W(1, "solidpc:s", state="granted", end=self.NOW + 3600)
+        quiet = self.W(2, "solidpc:q", ttl=7200)
+        f = self.fc(self.probe("solidpc:s", ttl=600), [romulus], [quiet])
+        assert f.grantable and f.wait_s == 0 and f.queue_ahead == 1
+
+    def test_a_long_one_queues_behind_the_waiter_and_is_told_what_fits(self):
+        romulus = self.W(1, "solidpc:s", state="granted", end=self.NOW + 3600)
+        quiet = self.W(2, "solidpc:q", ttl=7200)
+        f = self.fc(self.probe("solidpc:s", ttl=7200), [romulus], [quiet])
+        assert not f.grantable
+        assert f.start == self.NOW + 3600 + 7200   # quiet holds its TTL first
+        assert f.queue_ahead == 1 and f.items[0][1] == [quiet]
+        assert f.backfill_ttl_s == 3600
+
+    def test_a_waiter_with_no_ttl_ahead_makes_it_unbounded(self):
+        romulus = self.W(1, "solidpc:s", state="granted", end=self.NOW + 3600)
+        quiet = self.W(2, "solidpc:q")
+        f = self.fc(self.probe("solidpc:s", ttl=7200), [romulus], [quiet])
+        assert not f.bounded and f.backfill_ttl_s == 3600
+
+    def test_several_items_one_start_and_blockers_per_item(self):
+        gpu = self.W(1, "bs2/gpu1:x", state="granted", end=self.NOW + 900)
+        f = self.fc(self.probe("solidpc/gpu0:x", "bs2/gpu1:x"), held=[gpu])
+        assert f.start == self.NOW + 900
+        assert [w for _, w in f.items] == [[], [gpu]]
+
+    def test_capacity_is_named_when_no_single_holder_blocks(self):
+        a = self.W(1, "ollama-cloud:s", state="granted", end=self.NOW + 60)
+        f = self.fc(self.probe("ollama-cloud:s"), held=[a],
+                    cap={"ollama-cloud": 1})
+        assert not f.grantable and f.start == self.NOW + 60
+        assert f.items[0][1] == [None]
+
+    def test_it_never_disagrees_with_a_grant(self):
+        romulus = self.W(1, "solidpc:s", state="granted", end=self.NOW + 3600)
+        quiet = self.W(2, "solidpc:q", ttl=7200)
+        for ttl in (60, 3599, 3600, 3601, 7200):
+            p = self.probe("solidpc:s", ttl=ttl)
+            f = self.fc(p, [romulus], [quiet])
+            p.seq = 99
+            granted = [c.id for c in decide([romulus], [quiet, p], {},
+                                            now=self.NOW,
+                                            end_of=lambda c: c.extra.get("end"))]
+            assert f.grantable == ("probe" in granted), ttl
+
+    def test_writes_nothing_to_the_claims_given(self):
+        quiet = self.W(2, "solidpc:q", ttl=7200)
+        before = dict(quiet.__dict__)
+        p = self.probe("solidpc:s")
+        self.fc(p, [], [quiet])
+        assert quiet.__dict__ == before and p.seq == 0 and p.state == "waiting"
+
+
 # ─── store (SQLite) ─────────────────────────────────────────────────────
 
 class Clock:

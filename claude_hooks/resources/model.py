@@ -469,6 +469,74 @@ def why_waiting(claim: Claim, granted: Sequence[Claim],
                               else max(0.0, limit - now)))
 
 
+@dataclass
+class Forecast:
+    """What a claim asked now would get, without asking (the network API's
+    ``forecast``, for agents deciding whether to queue, come back or skip).
+
+    ``start`` is the reservation :func:`plan` gives the probe as the last
+    waiter: ``now`` when it would be granted at once, :data:`NEVER` when
+    something ahead of it has no end. It is a lower bound — holders may
+    finish early, and only a jump or an extension moves it later.
+    """
+    now: float
+    grantable: bool
+    start: float
+    #: ``[(item, [claims in its way])]``, in the probe's item order: holders
+    #: first, then earlier waiters (capacity is named by a ``None`` entry).
+    items: list = field(default_factory=list)
+    #: Earlier waiters the probe would queue behind.
+    queue_ahead: int = 0
+    #: The longest TTL granted now without delaying anyone: NEVER = any;
+    #: None = no such TTL (a holder is in the way) or nothing to pass.
+    backfill_ttl_s: Optional[float] = None
+
+    @property
+    def bounded(self) -> bool:
+        return self.start != NEVER
+
+    @property
+    def wait_s(self) -> Optional[float]:
+        return None if not self.bounded else max(0.0, self.start - self.now)
+
+
+def forecast(probe: Claim, granted: Sequence[Claim],
+             waiting: Sequence[Claim], capacity: dict[str, int], *,
+             now: float, end_of: Optional[EndOf] = None) -> Forecast:
+    """What ``probe`` (its items, TTL and ``jump``) would get if it were
+    requested now, behind every claim already waiting. Writes nothing and
+    decides through :func:`plan`, so it can never disagree with a grant."""
+    probe = Claim(**{**probe.__dict__,
+                     "seq": max([c.seq for c in [*granted, *waiting]],
+                                default=0) + 1,
+                     "state": "waiting", "extra": {}})
+    grants, reserved = plan(granted, [*waiting, probe], capacity, now=now,
+                            end_of=end_of)
+    grantable = any(c.id == probe.id for c in grants)
+    # Claims granted in the same pass ahead of the probe hold too.
+    held_now = [*granted, *(c for c in grants if c.id != probe.id)]
+    queued = [w for w in waiting if w.id not in {c.id for c in grants}]
+    per_item = []
+    for it in probe.items:
+        one = Claim(id=probe.id, seq=probe.seq, items=(it,))
+        ways = [c for c in held_now if _conflicts(one, c)]
+        if blocker(one, held_now, capacity) is not None and not ways:
+            ways.append(None)               # capacity, no single holder
+        ways += [w for w in queued if _in_the_way(one, w, capacity)]
+        per_item.append((it, ways))
+    ahead = [w for w in queued if _in_the_way(probe, w, capacity)]
+    limit = None
+    if not grantable and blocker(probe, held_now, capacity) is None and ahead:
+        lim = backfill_limit(probe, granted, [*waiting, probe], capacity,
+                             now=now, end_of=end_of)
+        if lim is not None:
+            limit = NEVER if lim == NEVER else max(0.0, lim - now)
+    return Forecast(now=now, grantable=grantable,
+                    start=now if grantable else reserved.get(probe.id, NEVER),
+                    items=per_item, queue_ahead=len(ahead),
+                    backfill_ttl_s=limit)
+
+
 def covers(held: Claim, wanted: Sequence[Item]) -> bool:
     """Does ``held`` already give everything ``wanted`` asks for (same
     resources, at least as strong a mode)?"""
