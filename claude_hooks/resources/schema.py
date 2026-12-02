@@ -45,6 +45,16 @@ _EVENTS_COLS = """
     detail TEXT NOT NULL DEFAULT ''
 """
 
+#: Facts about the manager itself, one row each: ``manager_id`` (a UUID
+#: made once, so every server on this store reports the same manager and
+#: a hub can refuse a second one; docs/PLAN-resource-api.md §1).
+_META = """
+CREATE TABLE IF NOT EXISTS resource_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+)
+"""
+
 _DEFS = """
 CREATE TABLE IF NOT EXISTS resource_defs (
     name TEXT PRIMARY KEY,
@@ -70,7 +80,7 @@ def statements(dialect: str) -> list[str]:
         events = ("CREATE TABLE IF NOT EXISTS resource_events ("
                   "seq INTEGER PRIMARY KEY AUTOINCREMENT," + _EVENTS_COLS
                   + ")")
-    return [claims, events, _DEFS,
+    return [claims, events, _DEFS, _META,
             "CREATE INDEX IF NOT EXISTS resource_claims_session_idx "
             "ON resource_claims (session_id)",
             "CREATE INDEX IF NOT EXISTS resource_events_at_idx "

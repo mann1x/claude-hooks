@@ -135,11 +135,16 @@ def _same_process(c: Claim, pid: Optional[int],
 
 
 def _of_session(c: Claim, session_id: str, pid: Optional[int],
-                pid_started: Optional[float], host: str) -> bool:
+                pid_started: Optional[float], host: str,
+                session_prefix: str = "") -> bool:
     """Is ``c`` this session's? Its id, or — on its own host — the Claude
     Code process it follows: ``/clear`` and resume change the session id
     inside one process, and a session must never become a stranger to
-    its own claims (backup_models #2169)."""
+    its own claims (backup_models #2169). With ``session_prefix`` (the
+    network API's ``hub:<hub_id>:``, set from the caller's token, never
+    from the request), every claim of that hub, on any host."""
+    if session_prefix and c.session_id.startswith(session_prefix):
+        return True
     if session_id and c.session_id == session_id:
         return True
     return bool(pid and c.host == host
@@ -440,13 +445,21 @@ class ResourceStore:
                 lease_s: int = DEFAULT_LEASE_S,
                 reuse: bool = True,
                 perf: Optional[bool] = None,
-                jump: bool = False) -> Outcome:
+                jump: bool = False,
+                idempotent: bool = False) -> Outcome:
         """Queue a claim and grant it at once if it can be. With ``reuse``,
         a granted claim of the same session that follows the same process
         and already covers ``items`` is returned instead of queueing a
         second one behind it. A claim following another process (a ``run``
         or ``--follow-pid`` job) is never reused: it ends with that
-        process, and the new claim would be left holding nothing."""
+        process, and the new claim would be left holding nothing.
+
+        With ``idempotent`` the owner's session id is the request's key (the
+        network API's ``hub:<hub_id>:<run_id>``): a live claim of that
+        session, granted or still queued, is returned as it stands, so a
+        request retried after a lost reply never books a second claim —
+        which would queue behind the first (two claims of one session
+        conflict). The same key with other items is refused."""
         items = tuple(items)
         if not items:
             raise model.SpecError("a claim needs at least one resource")
@@ -458,6 +471,18 @@ class ResourceStore:
 
         def go(cur):
             live, capacity, _ = self._settle(cur)
+            if idempotent and owner.session_id:
+                same = [c for c in live if c.session_id == owner.session_id]
+                if same:
+                    c = same[0]
+                    if set(c.items) != set(items):
+                        raise model.SpecError(
+                            f"key {owner.session_id} already names claim "
+                            f"{c.id} for {c.label()}; a new request needs "
+                            "a new key")
+                    out = self._outcome(c, live, capacity)
+                    out.reused = True
+                    return out
             if reuse and owner.session_id:
                 for c in live:
                     if (c.state == "granted" and c.host == owner.host
@@ -521,6 +546,48 @@ class ResourceStore:
             end_of=self.end_of), position=pos,
             starts_at=reserved.get(c.id))
 
+    def forecast(self, items: Sequence[Item], *, ttl_s: float = 0,
+                 jump: bool = False) -> model.Forecast:
+        """What a claim for ``items`` would get if asked now
+        (:func:`model.forecast`). Books nothing; the settle that runs first
+        drops ended claims, as any read through the lock does."""
+        items = tuple(items)
+        if not items:
+            raise model.SpecError("a forecast needs at least one resource")
+        probe = Claim(id="forecast", seq=0, items=items,
+                      session_id="forecast",
+                      ttl_s=int(ttl_s) if ttl_s and ttl_s > 0 else 0,
+                      jump=jump)
+
+        def go(cur):
+            live, capacity, _ = self._settle(cur)
+            return model.forecast(
+                probe, [c for c in live if c.state == "granted"],
+                [c for c in live if c.state == "waiting"], capacity,
+                now=self._clock(), end_of=self.end_of)
+
+        return self._run(go)
+
+    def manager_id(self) -> str:
+        """This store's manager id, made once (``resource_meta``)."""
+        def go(cur):
+            cur.execute(self._q(
+                "SELECT value FROM resource_meta WHERE key = ?"),
+                ("manager_id",))
+            row = cur.fetchone()
+            if row:
+                return row[0]
+            mid = uuid.uuid4().hex
+            cur.execute(self._q(
+                "INSERT INTO resource_meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT (key) DO NOTHING"), ("manager_id", mid))
+            cur.execute(self._q(
+                "SELECT value FROM resource_meta WHERE key = ?"),
+                ("manager_id",))
+            return cur.fetchone()[0]
+
+        return self._run(go)
+
     def get(self, claim_id: str) -> Optional[Outcome]:
         """Settle, then where ``claim_id`` stands; None once it is gone."""
         def go(cur):
@@ -564,7 +631,8 @@ class ResourceStore:
                 session_id: str = "", resources: Iterable[str] = (),
                 force: bool = False, event: str = "released",
                 by: str = "", pid: Optional[int] = None,
-                pid_started: Optional[float] = None
+                pid_started: Optional[float] = None,
+                session_prefix: str = ""
                 ) -> tuple[list[Claim], list[Claim]]:
         """Release claims. ``claim_ids`` must belong to ``session_id``
         unless ``force``; with ``resources`` (and no ids) every claim of
@@ -580,14 +648,14 @@ class ResourceStore:
             done, refused = [], []
             for c in live:
                 mine = _of_session(c, session_id, pid, pid_started,
-                                   self.host)
+                                   self.host, session_prefix)
                 if ids:
                     if c.id not in ids:
                         continue
                     if not force and not mine:
                         refused.append(c)
                         continue
-                elif not (session_id or pid) or not mine:
+                elif not (session_id or pid or session_prefix) or not mine:
                     continue
                 elif names and not names & {i.resource for i in c.items}:
                     continue
@@ -604,11 +672,13 @@ class ResourceStore:
 
         return self._run(go)
 
-    def renew(self, *, session_id: str = "", claim_ids: Iterable[str] = ()
-              ) -> int:
+    def renew(self, *, session_id: str = "", claim_ids: Iterable[str] = (),
+              session_prefix: str = "") -> int:
         """Renew the leases of this host's live claims — all of them, or
         one session's, or the given ids. Ended ones are dropped by the
-        settle that runs first."""
+        settle that runs first. With ``session_prefix`` (the network API,
+        from the caller's token) only that hub's claims, on whatever host
+        they run: an agent's claim names its own host, not the server's."""
         ids = set(claim_ids or ())
 
         def go(cur):
@@ -616,7 +686,10 @@ class ResourceStore:
             now_iso = self._now_iso()
             n = 0
             for c in live:
-                if c.host != self.host:
+                if session_prefix:
+                    if not c.session_id.startswith(session_prefix):
+                        continue
+                elif c.host != self.host:
                     continue
                 if ids and c.id not in ids:
                     continue
@@ -634,7 +707,7 @@ class ResourceStore:
                by_s: float = 0, force: bool = False,
                pid: Optional[int] = None,
                pid_started: Optional[float] = None,
-               jump: bool = False
+               jump: bool = False, session_prefix: str = ""
                ) -> tuple[list[tuple[Claim, str]], list[Claim]]:
         """Move claims' expiry in place: the claim keeps its id, its grant
         and its place in the queue, which a release + acquire loses (a FIFO
@@ -658,14 +731,14 @@ class ResourceStore:
                                    end_of=self.end_of)
             for c in live:
                 mine = _of_session(c, session_id, pid, pid_started,
-                                   self.host)
+                                   self.host, session_prefix)
                 if ids:
                     if c.id not in ids:
                         continue
                     if not force and not mine:
                         refused.append(c)
                         continue
-                elif not (session_id or pid) or not mine:
+                elif not (session_id or pid or session_prefix) or not mine:
                     continue
                 elif names and not names & {i.resource for i in c.items}:
                     continue

@@ -849,6 +849,90 @@ class TestPostgresLive:
         assert got["s"] < 5
 
 
+class TestNetApiStore:
+    """What the network API needs from the store (ch-34): an agent's claim
+    names its own host and lives by its lease, and only its hub (by the
+    token's ``hub:<id>:`` prefix) may renew, extend or release it."""
+
+    HUB = "hub:h1:"
+
+    def agent(self, run, host="pandorum", hub=HUB):
+        return Owner(session_id=f"{hub}{run}", alias=f"pandorum/{run}",
+                     host=host, pid=None, pid_started=None)
+
+    def test_manager_id_is_made_once_per_store(self, db, tmp_path):
+        a = mk(db).manager_id()
+        assert len(a) == 32 and mk(db).manager_id() == a
+        assert mk(str(tmp_path / "other.db")).manager_id() != a
+
+    def test_forecast_reads_the_live_table_and_books_nothing(self, db):
+        clock = Clock()
+        st = mk(db, clock=clock)
+        assert st.forecast(items("solidpc/gpu0"), ttl_s=600).grantable
+        st.request(items("solidpc/gpu0"), owner("A"), ttl_s=3600)
+        f = st.forecast(items("solidpc/gpu0"), ttl_s=600)
+        assert not f.grantable and f.wait_s == 3600
+        assert f.items[0][1][0].session_id == "A"
+        assert len(st.status()[0]) == 1
+
+    def test_idempotent_retry_returns_the_queued_claim(self, db):
+        st = mk(db)
+        st.request(items("solidpc/gpu0"), owner("A"), ttl_s=3600)
+        q = st.request(items("solidpc/gpu0"), self.agent("r1"), ttl_s=60,
+                       lease_s=300, reuse=False, idempotent=True)
+        again = st.request(items("solidpc/gpu0"), self.agent("r1"), ttl_s=60,
+                           lease_s=300, reuse=False, idempotent=True)
+        assert not q.granted and again.claim.id == q.claim.id and again.reused
+        assert len(st.status()[0]) == 2
+        with pytest.raises(model.SpecError, match="new key"):
+            st.request(items("solidpc/gpu1"), self.agent("r1"), ttl_s=60,
+                       reuse=False, idempotent=True)
+
+    def test_an_agents_lease_is_renewed_across_hosts_by_its_hub(self, db):
+        clock = Clock()
+        st = mk(db, host="solidpc", clock=clock)
+        c = st.request(items("solidpc/gpu0"), self.agent("r1"), ttl_s=3600,
+                       lease_s=300, reuse=False, idempotent=True).claim
+        clock.t += 200
+        assert st.renew(claim_ids=[c.id]) == 0     # this host's claims only
+        assert st.renew(claim_ids=[c.id], session_prefix="hub:h2:") == 0
+        assert st.renew(claim_ids=[c.id], session_prefix=self.HUB) == 1
+        clock.t += 200
+        assert st.get(c.id) is not None            # 200 s since the renewal
+        clock.t += 200
+        assert st.get(c.id) is None                # lease lapsed
+        assert st.events(1)[0]["event"] == "lease_lapsed"
+
+    def test_a_hub_releases_its_own_claims_only_with_a_reason(self, db):
+        st = mk(db)
+        mine = st.request(items("solidpc/gpu0"), self.agent("r1"),
+                          ttl_s=60, reuse=False).claim
+        theirs = st.request(items("solidpc/gpu1"),
+                            self.agent("r9", hub="hub:h2:"), ttl_s=60,
+                            reuse=False).claim
+        done, refused = st.release([theirs.id], session_prefix=self.HUB,
+                                   by="done")
+        assert not done and [c.id for c in refused] == [theirs.id]
+        st.request(items("solidpc/gpu2"), self.agent("r2"), ttl_s=60,
+                   reuse=False)
+        done, _ = st.release(session_prefix=self.HUB, by="shutdown")
+        assert {c.id for c in done} >= {mine.id}
+        assert [c.session_id for c, *_ in [(o.claim,) for o in st.status()[0]]
+                ] == [theirs.session_id]
+        assert st.events(1)[0]["detail"] == "shutdown"
+
+    def test_a_hub_extends_its_agents_claim_on_another_host(self, db):
+        st = mk(db, host="solidpc")
+        c = st.request(items("solidpc/gpu0"), self.agent("r1"), ttl_s=600,
+                       reuse=False).claim
+        done, refused = st.extend([c.id], ttl_s=3600,
+                                  session_prefix=self.HUB)
+        assert [x.id for x, _ in done] == [c.id] and not refused
+        done, refused = st.extend([c.id], ttl_s=7200,
+                                  session_prefix="hub:h2:")
+        assert not done and [x.id for x in refused] == [c.id]
+
+
 class TestBackfillStore:
     def test_the_screenshot_case_and_an_extension_capped_at_the_reservation(
             self, db):
