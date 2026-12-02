@@ -222,7 +222,10 @@ class ResourceStore:
         # isolation_level=None: this module issues BEGIN IMMEDIATE itself,
         # which takes the write lock up front — two deciders can then
         # never both read the same table and grant the same resource.
-        conn = sqlite3.connect(str(path), timeout=30, isolation_level=None)
+        # check_same_thread=False: ``_lock`` serializes every use, and the
+        # network API's server calls the store from its request threads.
+        conn = sqlite3.connect(str(path), timeout=30, isolation_level=None,
+                               check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=30000")
         return conn

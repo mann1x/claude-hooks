@@ -215,6 +215,22 @@ def perf_tag(claim: "Claim") -> str:
             None: "perf not stated"}[perf_of(claim)]
 
 
+def perf_holder_in(claims: Iterable["Claim"], host: str, *,
+                   mine: Optional[Callable[["Claim"], bool]] = None
+                   ) -> Optional["Claim"]:
+    """The first claim on ``host`` whose timing matters (:func:`perf_of`),
+    skipping the caller's own (``mine``). The one reading behind
+    ``api.perf_holder``, ``claude-hooks-res perf-check`` and the network
+    API's ``perf-check``."""
+    host = host.lower()
+    for c in claims:
+        if mine is not None and mine(c):
+            continue
+        if perf_of(c) and any(root(it.resource) == host for it in c.items):
+            return c
+    return None
+
+
 def check_perf(items: Sequence[Item], perf: Optional[bool]) -> None:
     """Refuse a quiet claim declared not performance-sensitive."""
     if perf is False and any(i.mode == QUIET for i in items):

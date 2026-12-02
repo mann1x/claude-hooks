@@ -116,13 +116,9 @@ def perf_holder(host: Optional[str] = None, *,
         log.debug("resources: perf check failed", exc_info=True)
         return None
     from claude_hooks.resources import model
-    for c in held:
-        if session_id and c.session_id == session_id:
-            continue
-        if model.perf_of(c) and any(
-                it.resource.split("/")[0] == host for it in c.items):
-            return c
-    return None
+    return model.perf_holder_in(
+        held, host,
+        mine=(lambda c: c.session_id == session_id) if session_id else None)
 
 
 def quiet_holder(host: Optional[str] = None, *,
