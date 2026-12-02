@@ -45,7 +45,15 @@ def _read_password(path: Optional[str]) -> str:
     if path:
         return Path(path).read_text(encoding="utf-8").splitlines()[0].strip()
     if not sys.stdin.isatty():
-        return sys.stdin.readline().strip()
+        # No terminal (a `!` command in Claude Code, a script): read one
+        # line, and say so when there was none rather than calling an
+        # empty password too short.
+        line = sys.stdin.readline().strip()
+        if not line:
+            raise SystemExit(
+                "no terminal to ask in and nothing on stdin: run it in a "
+                "terminal, or use --password-file F (first line of F)")
+        return line
     a = getpass.getpass("pairing password: ")
     if a != getpass.getpass("again: "):
         raise SystemExit("the two passwords differ; nothing changed")
