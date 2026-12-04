@@ -33,7 +33,8 @@ from claude_hooks.resources.store import Owner, ResourceStore, parse_iso
 log = logging.getLogger("claude_hooks.netapi")
 
 FEATURES = ("resources", "forecast", "perf-check", "idempotency",
-            "hub-release", "pairing-v1")
+            "hub-release", "pairing-v1", "mail", "mail-wait",
+            "mail-delivered", "client-msg-id")
 MAX_BODY = 256 * 1024
 MAX_WAIT_S = 60.0
 DEFAULT_LEASE_S = 300
@@ -72,8 +73,19 @@ class Api:
     def __init__(self, store: ResourceStore, pairing: Pairing, *,
                  cert_dir: Path, clock: Callable[[], float] = time.time,
                  default_lease_s: int = DEFAULT_LEASE_S,
-                 max_wait_s: float = MAX_WAIT_S):
+                 max_wait_s: float = MAX_WAIT_S,
+                 mail_store=None, here: Optional[str] = None,
+                 mail_wait_poll_s: Optional[float] = None,
+                 wake_fn: Optional[Callable] = None):
+        from claude_hooks.netapi.mail import WAIT_POLL_S, MailRoutes
         self.store, self.pairing, self.cert_dir = store, pairing, cert_dir
+        if here is None:
+            from claude_hooks.mailbox.store import host_name
+            here = host_name()
+        self.mail = MailRoutes(
+            mail_store, here=here, error=ApiError, clock=clock,
+            wait_poll_s=(WAIT_POLL_S if mail_wait_poll_s is None
+                         else mail_wait_poll_s), wake_fn=wake_fn)
         self.clock = clock
         self.default_lease_s = default_lease_s
         self.max_wait_s = max_wait_s
@@ -133,6 +145,10 @@ class Api:
         if p[:1] == ["resources"]:
             hub = self._auth(token, addr, scope="resources")
             return self._resources(method, p[1:], query, body, hub)
+        if p[:1] == ["mail"]:
+            hub = self._auth(token, addr, scope="mail")
+            return self.mail.route(method, p[1:], query, body, hub,
+                                   self.max_wait_s)
         raise ApiError(404, "not_found", f"no route {method} {path}")
 
     def _auth(self, token: str, addr: str, scope: str = "") -> Hub:
@@ -151,7 +167,8 @@ class Api:
     def health(self) -> dict:
         return {"ok": True, "version": _version(), "api_version": API_VERSION,
                 "features": list(FEATURES), "manager_id": self.manager_id,
-                "pairing_open": self.pairing.open}
+                "pairing_open": self.pairing.open,
+                "mail": self.mail.store is not None}
 
     def pair_hello(self) -> dict:
         out = self.pairing.hello()

@@ -217,7 +217,8 @@ alias, a live session's alias, an alias live on another host).
 | `GET /v1/mail/inbox?as=&include_read=&query=&since=&page=` | an agent's inbox, one page |
 | `POST /v1/mail/read` | `{as, ids}` → bodies, marks read |
 | `POST /v1/mail/ack` | `{as, id(s), note}` |
-| `GET /v1/mail/wait?as=&timeout=60` | long-poll: returns the **unacked** mail of the hub's aliases named (`as` repeatable) at once, else when some arrives, else on the timeout. Mail stays returned until acked, so a hub that restarts between delivery and ack gets it again (at-least-once; the hub's mail-id dedupe makes it once) |
+| `GET /v1/mail/wait?as=&timeout=60` | long-poll: returns the **undelivered** mail of the hub's aliases named (`as` repeatable) at once, else when some arrives, else on the timeout. Mail stays returned until `delivered`, so a hub that restarts between the two gets it again (at-least-once; the hub's mail-id dedupe makes it once) |
+| `POST /v1/mail/delivered` `{ids}` | stamps `delivered_at` after the hub's ingest commits. Built in M1 instead of reusing the mailbox ack, which needs a read and is a note to the sender (shape mailed to ollama, #2521) |
 | `GET /v1/mail/inbox?as=&unacked=true` | the same set, paged, for a hub catching up |
 
 **Waking the other side.**
@@ -235,7 +236,7 @@ alias, a live session's alias, an alias live on another host).
   so two "new issue" mails would collapse), payload `to`, `from`,
   `subject`, `mail_id`, `sent_at` — never the body, which the agent reads
   with `mail_read` (mail can be large; the event log is durable). The hub
-  acks the mail only after the ingest commits. A spec with
+  confirms the mail (`POST /v1/mail/delivered`) only after the ingest commits. A spec with
   `eventType: mail.received` and `filters: {payload.to: "issues-triage@pandorum"}`
   starts the agent on mail — "new issues on this repo for you" starts the
   triage agent. An agent already running reads its inbox with the tool.

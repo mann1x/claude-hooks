@@ -77,18 +77,28 @@ def cmd_serve(args, cfg: dict) -> int:
     tls = cfg["tls"] and not args.no_tls
     if tls:
         certs.ensure(directory, cfg.get("san") or [])
-    store = ResourceStore.from_config(load_config())
+    config = load_config()
+    store = ResourceStore.from_config(config)
+    try:
+        from claude_hooks.mailbox.relay import _store_from_config
+        mail_store = _store_from_config(config)
+    except Exception as e:
+        logging.getLogger("claude_hooks.netapi").warning(
+            "claude-hooks-api: no mailbox (%s); /v1/mail answers 503", e)
+        mail_store = None
     api = Api(store, Pairing(directory / "pairing.json"),
               cert_dir=directory,
               default_lease_s=int(cfg["default_lease_s"]),
-              max_wait_s=float(cfg["max_wait_s"]))
+              max_wait_s=float(cfg["max_wait_s"]),
+              mail_store=mail_store)
     bind = args.bind or cfg["bind"]
     port = int(args.port or cfg["port"])
     srv = ApiServer((bind, port), api, tls=tls)
     logging.getLogger("claude_hooks.netapi").info(
-        "claude-hooks-api on %s://%s:%d, manager %s, pairing %s",
+        "claude-hooks-api on %s://%s:%d, manager %s, pairing %s, mail %s",
         "https" if tls else "http", bind, port, api.manager_id,
-        "open" if api.pairing.open else "closed")
+        "open" if api.pairing.open else "closed",
+        "on" if mail_store is not None else "off")
 
     def stop(*_):
         srv.shutdown()

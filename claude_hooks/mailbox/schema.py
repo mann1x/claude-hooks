@@ -211,28 +211,44 @@ ADDED_REGISTRY_COLUMNS = (
 )
 
 
-def missing_columns(cur, dialect: str) -> list[tuple[str, str]]:
-    """``(column, type)`` pairs the registry table still lacks."""
+#: Message columns added for the network API (ch-34 M1):
+#: ``delivered_at`` — a hub took the mail from ``/v1/mail/wait`` and
+#: committed it (its event ingest); until then the wait keeps returning it.
+#: It is not ``read_at`` (the agent has not read it) and not the ack (a
+#: note to the sender, which needs a read). ``client_msg_id`` — the
+#: sender's own id for a send, so a resend after a lost reply returns the
+#: first send's ids instead of writing again.
+ADDED_MESSAGE_COLUMNS = (
+    ("delivered_at", "TIMESTAMPTZ", "TEXT"),
+    ("client_msg_id", "TEXT", "TEXT"),
+)
+
+_ADDED = {"session_registry": ADDED_REGISTRY_COLUMNS,
+          "session_messages": ADDED_MESSAGE_COLUMNS}
+
+
+def missing_columns(cur, dialect: str,
+                    table: str = "session_registry") -> list[tuple[str, str]]:
+    """``(column, type)`` pairs ``table`` still lacks."""
+    added = _ADDED[table]
     if dialect == "postgres":
         cur.execute(
             "SELECT column_name FROM information_schema.columns "
-            "WHERE table_name = 'session_registry' "
-            "AND table_schema = current_schema()")
+            "WHERE table_name = %s AND table_schema = current_schema()",
+            (table,))
         have = {r[0] for r in cur.fetchall()}
-        return [(c, pg) for c, pg, _ in ADDED_REGISTRY_COLUMNS
-                if c not in have]
-    cur.execute("PRAGMA table_info(session_registry)")
+        return [(c, pg) for c, pg, _ in added if c not in have]
+    cur.execute(f"PRAGMA table_info({table})")
     have = {r[1] for r in cur.fetchall()}
-    return [(c, lite) for c, _, lite in ADDED_REGISTRY_COLUMNS
-            if c not in have]
+    return [(c, lite) for c, _, lite in added if c not in have]
 
 
-def add_column(column: str, coltype: str, dialect: str) -> str:
+def add_column(column: str, coltype: str, dialect: str,
+               table: str = "session_registry") -> str:
     # IF NOT EXISTS where the dialect has it: two processes can both see
     # the column missing, and the loser must not fail its schema pass.
     guard = "IF NOT EXISTS " if dialect == "postgres" else ""
-    return (f"ALTER TABLE session_registry ADD COLUMN {guard}"
-            f"{column} {coltype}")
+    return f"ALTER TABLE {table} ADD COLUMN {guard}{column} {coltype}"
 
 
 def statements(dialect: str) -> list[str]:

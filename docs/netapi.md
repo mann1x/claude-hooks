@@ -94,7 +94,7 @@ no mode = exclusive), several at once, granted all or nothing.
 
 | Call | |
 |---|---|
-| `GET /v1/health` | `version`, `api_version`, `features`, `manager_id`, `pairing_open` |
+| `GET /v1/health` | `version`, `api_version`, `features`, `manager_id`, `pairing_open`, `mail` |
 | `GET /v1/resources` | holders, queue, capacities, definitions |
 | `POST /v1/resources/forecast` `{items, ttl_s}` | what a claim asked now would get (below); books nothing |
 | `GET /v1/resources/perf-check?host=` | `{measuring, holder}`: someone else's measurement (quiet, or `perf: true`) on that host |
@@ -142,9 +142,51 @@ Rules worth knowing:
 - `backfill_ttl_s`: the longest TTL granted now without delaying anyone
   (`-1` = any); `null` when a holder is in the way.
 
+## Mail API
+
+Scope `mail` (on by default), on the same `MailboxStore` the sessions use:
+addressing (`alias`, `alias@host`, `alias*`), dedupe, paging and expiry are
+the mailbox's own. An agent's address is a **durable alias owned by its
+hub** (`owner = hub:<hub_id>`, from the token), so it receives mail while no
+run is going; a token acts only as aliases its hub owns (`403
+not_your_alias` otherwise), and the mailbox's refusals hold (another
+owner's durable alias, a live session's alias, an alias live on another
+host → `409 refused`).
+
+| Call | |
+|---|---|
+| `POST /v1/mail/aliases` `{alias, ttl_days?, os?}` | register (201) or renew (200); a bare alias takes the hub's host |
+| `GET /v1/mail/aliases` | this hub's aliases |
+| `DELETE /v1/mail/aliases/{alias[@host]}` | remove one |
+| `GET /v1/mail/sessions?alias=&os=` | who can be written to; `agent: true` for hub aliases |
+| `POST /v1/mail/messages` `{from, to, subject, body, priority?, client_msg_id?, expires_days?}` | 201 `{ids, destinations, skipped, woken}`; the same `client_msg_id` from the same alias again → 200 with the first send's `ids` and `duplicate: true` |
+| `GET /v1/mail/inbox?as=&include_read=&query=&since=&page=&limit=` | one page, no bodies |
+| `POST /v1/mail/read` `{as, ids}` | bodies; marks them read |
+| `POST /v1/mail/ack` `{as, id(s), note}` | the reply note the sender sees (needs the mail read) |
+| `GET /v1/mail/wait?as=&as=&timeout=60` | the hub's bridge: undelivered, unread mail of the named aliases (none named = all of the hub's), at once or as it arrives, never bodies |
+| `POST /v1/mail/delivered` `{ids, as?}` | stamp `delivered_at` once the hub has committed the mail (its event ingest) |
+
+- **Delivery is at least once.** `wait` keeps returning a message until
+  `delivered` stamps it (or someone reads it), so a hub that dies between
+  the two gets it again; the hub's mail-id dedupe makes it once.
+  `delivered_at` is a column of its own: the mailbox ack needs a read and is
+  a note to the sender, so it cannot also mean "the hub has it".
+- **Waking a session.** Mail to a session on this server's host is pushed
+  into that session's Claude Code inbox (an idle session starts a turn; the
+  line says it is not the user). Each session's hook launcher publishes its
+  inbox socket and token to `~/.claude/claude-hooks-inbox/<pid>.json`
+  (directory 0700, file 0600, never the shared registry), and the server
+  trusts a record only for the live process it names (pid and start time).
+  Elsewhere the session's next turn is the delivery, as for any mail.
+  `woken` lists who was reached.
+- No mailbox on the server's host (no pgvector / sqlite_vec) → every
+  `/v1/mail` call answers `503 mail_unavailable`, and `/v1/health` says
+  `mail: false`.
+
 ## Tests
 
 `tests/test_netapi.py` (pairing, both certificate makers, every route over
-real HTTPS, a wrong certificate refused), `TestForecast` and
+real HTTPS, a wrong certificate refused), `tests/test_netapi_mail.py` (the mail
+routes, the wait / delivered bridge, the inbox record), `TestForecast` and
 `TestNetApiStore` in `tests/test_resources.py`, `TestNetApi` in
 `tests/test_deploy_completeness.py`.

@@ -612,3 +612,7 @@ def _interactive_session(monkeypatch, tmp_path):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CLAUDE_HOOKS_SESSIONS_DIR",
                        str(tmp_path / "claude-sessions"))
+    # The published inbox records (claude_hooks/mailbox/inbox_socket.py):
+    # a test never reads or writes the live sessions' tokens.
+    monkeypatch.setenv("CLAUDE_HOOKS_INBOX_DIR",
+                       str(tmp_path / "claude-hooks-inbox"))

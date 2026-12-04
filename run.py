@@ -66,6 +66,14 @@ def main() -> int:
             # [] still says "looked": the daemon must not walk its own
             # ancestry, which is not this session's.
             event["claude_client"] = list(client) if client else []
+            # Where this session's inbox socket is, so claude-hooks-api
+            # can wake it when a hub agent mails it (ch-34 M1). Only this
+            # process has the socket and token in its environment; the
+            # file is 0600 under ~/.claude, never the shared registry.
+            if client and event_name in ("SessionStart",
+                                         "UserPromptSubmit"):
+                from claude_hooks.mailbox.inbox_socket import publish
+                publish(client)
         except Exception:
             pass
 

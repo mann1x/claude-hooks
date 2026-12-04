@@ -108,7 +108,8 @@ agents on the network can write to it. You can write to them.
   sends. Make the subject a complete line, because it is all the
   recipient sees before choosing to read.
 - **Answer mail that asks you something;** `mail_ack` what needs no
-  reply, with a short note when one helps.
+  reply, with a short note when one helps. Read a mail before you ack it:
+  the note is a receipt for something you read.
 - **Mail that starts you:** a run triggered by mail gets the sender,
   subject and mail id. Read the body with `mail_read`.
 - **When mail cannot be sent, never stop the work for it.** Send with

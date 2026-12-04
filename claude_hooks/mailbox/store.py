@@ -176,16 +176,17 @@ class MailboxStore:
                 with _cursor(conn) as cur:
                     for stmt in schema.statements(self.dialect):
                         cur.execute(stmt)
-                    for col, coltype in schema.missing_columns(
-                            cur, self.dialect):
-                        try:
-                            cur.execute(schema.add_column(
-                                col, coltype, self.dialect))
-                        except Exception:
-                            # SQLite has no IF NOT EXISTS here: a
-                            # concurrent process added it first.
-                            if self.dialect != "sqlite":
-                                raise
+                    for table in ("session_registry", "session_messages"):
+                        for col, coltype in schema.missing_columns(
+                                cur, self.dialect, table):
+                            try:
+                                cur.execute(schema.add_column(
+                                    col, coltype, self.dialect, table))
+                            except Exception:
+                                # SQLite has no IF NOT EXISTS here: a
+                                # concurrent process added it first.
+                                if self.dialect != "sqlite":
+                                    raise
                 conn.commit()
                 self._ready = True
             except Exception:
@@ -902,6 +903,21 @@ class MailboxStore:
                 raise
         return True
 
+    def slot_rows(self, pairs: Sequence[tuple]) -> list[dict]:
+        """The registry rows of the given ``(alias, host)`` slots, with the
+        Claude Code process behind each (``client_pid`` /
+        ``client_started``) — what a server on that host needs to wake
+        the session."""
+        pairs = [(a, h) for a, h in pairs if a and h]
+        if not pairs:
+            return []
+        where = " OR ".join("(alias = ? AND host = ?)" for _ in pairs)
+        params = tuple(x for p in pairs for x in p)
+        return self._read(lambda cur: (cur.execute(self._q(
+            "SELECT " + ", ".join(schema.SESSION_COLUMNS) +
+            " FROM session_registry WHERE " + where), params),
+            self._rows(cur, schema.SESSION_COLUMNS))[1])
+
     def durable_rows(self, *, owner: Optional[str] = None) -> list[dict]:
         """Durable registrations, optionally only ``owner``'s."""
         where, params = "durable = 1", []
@@ -1036,12 +1052,29 @@ class MailboxStore:
              from_alias: str, from_session: Optional[str] = None,
              from_host: Optional[str] = None,
              priority: int = 0,
-             expires_days: Optional[int] = None) -> dict:
+             expires_days: Optional[int] = None,
+             client_msg_id: Optional[str] = None) -> dict:
         """Resolve, then insert one row per recipient.
 
         Resolution happens *before* anything is written, so an ambiguous
         address leaves no partial delivery behind.
+
+        ``client_msg_id`` is the sender's own id for this send (the
+        network API's hubs keep an outbox and resend after a lost reply):
+        when ``from_alias@from_host`` already sent one with that id, the
+        first send's result comes back with ``duplicate: True`` and
+        nothing is written.
         """
+        if client_msg_id:
+            first = self.sent_with_client_id(
+                from_alias, from_host or host_name(), client_msg_id)
+            if first:
+                return {"ids": [r["id"] for r in first], "address": None,
+                        "recipients": [],
+                        "destinations": [(r["to_alias"], r["to_host"])
+                                         for r in first],
+                        "broadcast_group": first[0]["broadcast_group"],
+                        "skipped": [], "duplicate": True}
         if not subject or not subject.strip():
             raise MailboxError("subject is required — it is the whole of "
                                "what the recipient sees before reading.")
@@ -1122,14 +1155,14 @@ class MailboxStore:
         if group is not None and len(fresh) < 2:
             group = None
             fresh = [(t, r[:7] + (None,) + r[8:]) for t, r in fresh]
-        rows = [r for _, r in fresh]
+        rows = [r + (client_msg_id or None,) for _, r in fresh]
 
         sql = self._q(
             "INSERT INTO session_messages "
             "(created_at, from_alias, from_session, from_host, to_alias, "
             " to_session, to_host, broadcast_group, subject, body, "
-            " priority, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            " priority, expires_at, client_msg_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         ids: list[int] = []
         with self._lock:
             conn = self._connect()
@@ -1155,7 +1188,94 @@ class MailboxStore:
             else destinations
         return {"ids": ids, "address": address, "recipients": recipients,
                 "destinations": delivered,
-                "broadcast_group": group, "skipped": skipped}
+                "broadcast_group": group, "skipped": skipped,
+                "duplicate": False}
+
+    def sent_with_client_id(self, from_alias: str, from_host: str,
+                            client_msg_id: str) -> list[dict]:
+        """The rows one sender wrote under ``client_msg_id``, oldest first
+        (a broadcast wrote several), cancelled ones included: a resend of
+        a withdrawn message is still a resend."""
+        self.ensure_schema()
+        cols = ("id", "to_alias", "to_host", "broadcast_group")
+        return self._read(lambda cur: (cur.execute(self._q(
+            f"SELECT {', '.join(cols)} FROM session_messages "
+            "WHERE from_alias = ? AND from_host = ? AND client_msg_id = ? "
+            "ORDER BY id"), (from_alias, from_host, client_msg_id)),
+            self._rows(cur, cols))[1])
+
+    # ─── network API delivery (ch-34 M1) ─────────────────────────────
+
+    #: What ``undelivered`` returns: never the body.
+    DELIVERY_COLUMNS = ("id", "created_at", "from_alias", "from_host",
+                        "to_alias", "to_session", "to_host", "subject",
+                        "priority", "body_chars", "client_msg_id")
+
+    def _to_any(self, mailboxes: Sequence[tuple]) -> tuple[str, list]:
+        """A WHERE fragment matching mail for any ``(alias, host,
+        session_id)``, as :meth:`_inbox_where` matches one."""
+        parts, params = [], []
+        for alias, host, sid in mailboxes:
+            parts.append("(to_alias = ? AND (to_host IS NULL "
+                         "OR to_host = ?))")
+            params += [alias, host]
+            if sid:
+                parts.append("to_session = ?")
+                params.append(sid)
+        return "(" + " OR ".join(parts) + ")", params
+
+    def undelivered(self, mailboxes: Sequence[tuple], *,
+                    limit: int = 100) -> list[dict]:
+        """Mail for the given mailboxes that no hub has taken yet
+        (``delivered_at`` NULL) and nobody has read, oldest first — what
+        ``/v1/mail/wait`` hands a hub until it confirms delivery."""
+        if not mailboxes:
+            return []
+        self.ensure_schema()
+        to, params = self._to_any(mailboxes)
+        cols = self.DELIVERY_COLUMNS
+        select = ", ".join("LENGTH(body)" if c == "body_chars" else c
+                           for c in cols)
+        sql = self._q(
+            f"SELECT {select} FROM session_messages WHERE {to} "
+            "AND cancelled_at IS NULL AND read_at IS NULL "
+            "AND delivered_at IS NULL AND expires_at > ? "
+            "ORDER BY id LIMIT ?")
+        return self._read(lambda cur: (cur.execute(
+            sql, tuple(params + [self._now(), int(limit)])),
+            self._rows(cur, cols))[1])
+
+    def mark_delivered(self, ids: Sequence[int],
+                       mailboxes: Sequence[tuple]) -> list[int]:
+        """Stamp ``delivered_at`` on those of ``ids`` addressed to the
+        given mailboxes and not yet stamped; return the ids stamped. An id
+        that is someone else's mail is left alone, as :meth:`read` does."""
+        ids = [int(i) for i in ids]
+        if not ids or not mailboxes:
+            return []
+        self.ensure_schema()
+        to, params = self._to_any(mailboxes)
+        marks = ", ".join("?" for _ in ids)
+        now = self._now()
+        with self._lock:
+            conn = self._connect()
+            try:
+                with _cursor(conn) as cur:
+                    cur.execute(self._q(
+                        f"SELECT id FROM session_messages WHERE id IN "
+                        f"({marks}) AND {to} AND delivered_at IS NULL"),
+                        tuple(ids + params))
+                    hit = [int(r[0]) for r in cur.fetchall()]
+                    if hit:
+                        m = ", ".join("?" for _ in hit)
+                        cur.execute(self._q(
+                            "UPDATE session_messages SET delivered_at = ? "
+                            f"WHERE id IN ({m})"), tuple([now] + hit))
+                conn.commit()
+            except Exception:
+                self._rollback(conn)
+                raise
+        return hit
 
     def _recent_identical(self, *, from_alias: str, from_host: str,
                           subject: str, body: str,

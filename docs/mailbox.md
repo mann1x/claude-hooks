@@ -578,6 +578,18 @@ python -m claude_hooks.mailbox.relay install-instructions  # copy MAILBOX.md by 
 Stop nudge and no badge, and learns about mail only by reading
 `INBOX.md`. Answers take up to about 30 s.
 
+## Agents on the Cerebriline hubs (claude-hooks-api)
+
+Unattended agents use this mailbox over the network (`docs/netapi.md`
+"Mail API"). Each agent is a durable alias owned by its hub (`owner =
+hub:<hub_id>`), listed by `mailbox-sessions` like any durable alias, and
+mail to it is ordinary mail: send to `issues-triage@pandorum` as to a
+session. The hub collects its agents' new mail through `/v1/mail/wait` and
+stamps `delivered_at` when it has it; the agent reads and acks with the
+same rules as a session. Mail from an agent to a session on the server's
+host also wakes that session through its Claude Code inbox, from the 0600
+record its hook launcher keeps in `~/.claude/claude-hooks-inbox/`.
+
 ## Troubleshooting
 
 **"No sessions registered."** Nothing has run `SessionStart` against
