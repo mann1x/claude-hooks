@@ -2961,6 +2961,14 @@ claude-consultants close <sid>     # release engine memory (reversible — next 
 `close` is **not** a "lock the session" — closed sessions auto-
 reopen on the next follow-up. It's purely a memory-pressure tool.
 
+An evicted session (about an hour after its last poll) is reopened from
+disk by `status`, `result`, `reopen` and `follow-up` alike, with no
+`--cwd`: the host-wide council index (`council_index.get()`) records the
+project of every run, and `status` / `result` also send the caller's
+directory (`?cwd=`) for a council the index never saw. Until 2026-12-04
+both read routes' disk fallbacks were stubs, so they answered 404 for
+every evicted session while `follow-up --cwd` still worked.
+
 ---
 
 ## Troubleshooting

@@ -9,6 +9,7 @@ the in-memory and on-disk views.
 from __future__ import annotations
 
 import time
+from unittest.mock import patch
 from pathlib import Path
 
 import pytest
@@ -550,9 +551,11 @@ class TestFollowUp:
                 app.state.sessions.pop(sid)
             assert sid not in app.state.sessions
 
-            # Without cwd → 400.
-            r = client.post(f"/v1/consult/{sid}/follow-up",
-                            json={"message": "x"})
+            # Without cwd and unknown to the council index → 400.
+            from consultants.server import council_index
+            with patch.object(council_index, "get", return_value=None):
+                r = client.post(f"/v1/consult/{sid}/follow-up",
+                                json={"message": "x"})
             assert r.status_code == 400
 
             # With cwd → 200, reconstructed in app.state.sessions.
@@ -633,9 +636,16 @@ class TestReopen:
             _wait_for_status(client, sid)
             with app.state.sessions_lock:
                 app.state.sessions.pop(sid)
-            r = client.post(f"/v1/consult/{sid}/reopen", json={})
+            # Unknown to the council index → the caller must name cwd.
+            from consultants.server import council_index
+            with patch.object(council_index, "get", return_value=None):
+                r = client.post(f"/v1/consult/{sid}/reopen", json={})
             assert r.status_code == 400
             assert "cwd" in r.json()["detail"].lower()
+            # Indexed (every run is) → found without a hint.
+            r = client.post(f"/v1/consult/{sid}/reopen", json={})
+            assert r.status_code == 200
+            assert r.json()["source"] == "disk"
 
     def test_404_when_no_artifact(self, isolated_home, project_dir):
         app = create_app(run_council=make_stub_runner())
@@ -1124,3 +1134,96 @@ class TestReaper:
                 assert app.state.sessions[sid].closed is False
         finally:
             app.state.reaper_stop.set()
+
+
+# ----------------------- evicted sessions stay readable ---------- #
+# RomulusAI #2518 (2026-12-04): the reaper evicts a finished session
+# about an hour after its last poll; status and result then answered 404
+# "session not found" (both disk fallbacks were stubs) while the session
+# sat intact on disk and follow-up could still reopen it. The agent read
+# the 404 as "gone" and started a fresh council, losing the chain.
+
+def _evict(app, sid: str) -> None:
+    with app.state.sessions_lock:
+        app.state.sessions.pop(sid)
+
+
+class TestEvictedSessionReads:
+    def _finished(self, client, project_dir) -> str:
+        sid = client.post("/v1/consult", json={
+            "message": "q", "cwd": str(project_dir),
+        }).json()["sid"]
+        _wait_for_status(client, sid)
+        return sid
+
+    def test_status_reopens_from_the_council_index(self, isolated_home,
+                                                   project_dir):
+        app = create_app(run_council=make_stub_runner())
+        with TestClient(app) as client:
+            sid = self._finished(client, project_dir)
+            _evict(app, sid)
+            r = client.get(f"/v1/consult/{sid}")
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["status"] == "completed"
+            assert "consultancy" in body
+            assert sid in app.state.sessions     # registered again
+
+    def test_result_reopens_from_the_council_index(self, isolated_home,
+                                                   project_dir):
+        app = create_app(run_council=make_stub_runner())
+        with TestClient(app) as client:
+            sid = self._finished(client, project_dir)
+            _evict(app, sid)
+            r = client.get(f"/v1/consult/{sid}/result")
+            assert r.status_code == 200, r.text
+
+    def test_cwd_hint_finds_a_council_the_index_never_saw(
+            self, isolated_home, project_dir):
+        from consultants.server import council_index
+        app = create_app(run_council=make_stub_runner())
+        with TestClient(app) as client:
+            sid = self._finished(client, project_dir)
+            _evict(app, sid)
+            with patch.object(council_index, "get", return_value=None):
+                r = client.get(f"/v1/consult/{sid}")
+                assert r.status_code == 404
+                assert "council index" in r.json()["detail"]
+                r = client.get(f"/v1/consult/{sid}",
+                               params={"cwd": str(project_dir)})
+                assert r.status_code == 200, r.text
+                _evict(app, sid)
+                r = client.get(f"/v1/consult/{sid}/result",
+                               params={"cwd": str(project_dir)})
+                assert r.status_code == 200, r.text
+
+    def test_follow_up_needs_no_cwd_for_an_indexed_parent(
+            self, isolated_home, project_dir):
+        app = create_app(run_council=make_stub_runner(),
+                         run_follow_up=make_stub_follow_up_runner())
+        with TestClient(app) as client:
+            sid = self._finished(client, project_dir)
+            _evict(app, sid)
+            r = client.post(f"/v1/consult/{sid}/follow-up",
+                            json={"message": "more"})
+            assert r.status_code == 200, r.text
+            _wait_for_status(client, r.json()["sid"])
+
+    def test_404_detail_says_where_it_looked(self, isolated_home,
+                                             project_dir):
+        app = create_app(run_council=make_stub_runner())
+        with TestClient(app) as client:
+            r = client.get("/v1/consult/csl-does-not-exist",
+                           params={"cwd": str(project_dir)})
+            assert r.status_code == 404
+            d = r.json()["detail"]
+            assert "not in memory" in d and str(project_dir) in d
+
+    def test_session_list_carries_sid(self, isolated_home, project_dir):
+        app = create_app(run_council=make_stub_runner())
+        with TestClient(app) as client:
+            sid = self._finished(client, project_dir)
+            rows = client.get("/v1/sessions",
+                              params={"cwd": str(project_dir)}).json()
+            row = next(r for r in rows["sessions"] if r["sid"] == sid)
+            assert row["session_id"] == sid

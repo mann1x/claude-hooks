@@ -378,8 +378,15 @@ def cmd_wait(args, base: str) -> int:
     return _consult_wait(args, base, {"sid": args.sid})
 
 
+def _cwd_qs(args) -> str:
+    """``?cwd=…``: where to look for a session the engine evicted and its
+    council index does not know (the engine finds indexed ones itself)."""
+    cwd = str(Path(getattr(args, "cwd", None) or os.getcwd()).resolve())
+    return "?" + urllib.parse.urlencode({"cwd": cwd})
+
+
 def cmd_status(args, base: str) -> int:
-    out = _http("GET", f"{base}/v1/consult/{args.sid}")
+    out = _http("GET", f"{base}/v1/consult/{args.sid}{_cwd_qs(args)}")
     print(json.dumps({"ok": True, **out}, indent=2))
     return 0
 
@@ -525,7 +532,7 @@ def cmd_list_open(args, base: str) -> int:
 
 
 def cmd_result(args, base: str) -> int:
-    out = _http("GET", f"{base}/v1/consult/{args.sid}/result")
+    out = _http("GET", f"{base}/v1/consult/{args.sid}/result{_cwd_qs(args)}")
     print(json.dumps({"ok": True, **out}, indent=2))
     return 0
 
@@ -2562,6 +2569,9 @@ def build_parser() -> argparse.ArgumentParser:
     # status
     s = sub.add_parser("status", help="Poll a session's status.")
     s.add_argument("sid")
+    s.add_argument("--cwd", help="project the council ran in, for an "
+                   "evicted session the council index does not know "
+                   "(default: the current directory)")
     s.set_defaults(fn=cmd_status)
 
     # wait — the one waiter: backgrounded, its exit is the notification
@@ -2577,6 +2587,7 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("result", help="Fetch a completed session's "
                        "summary + metadata.")
     r.add_argument("sid")
+    r.add_argument("--cwd", help="as for status")
     r.set_defaults(fn=cmd_result)
 
     # follow-up — live-session iteration. Returns a NEW sid.

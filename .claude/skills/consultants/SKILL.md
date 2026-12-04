@@ -485,6 +485,13 @@ If the parent sid is in the warm pool, follow-up resolves
 sub-second; if not, it auto-reopens from disk (~5–10s). Mention so
 a 10s pause doesn't look like a hang. Don't gate on it.
 
+An old session is never "gone" because the engine evicted it: the engine
+drops a finished session from memory about an hour after its last poll,
+and `status` / `result` / `follow-up` reopen it from disk (the council
+index records every run's project). A 404 means no session folder exists
+for that sid: it names where the engine looked. Don't start a fresh
+council in place of a follow-up on an older sid.
+
 ### 3. Fire the follow-up
 
 ```

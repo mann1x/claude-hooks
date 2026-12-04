@@ -869,22 +869,19 @@ def create_app(*, run_council: Optional[RunCouncilFn] = None,
 
     # ----------------------- poll -------------------------------- #
     @app.get("/v1/consult/{sid}")
-    def poll(sid: str) -> dict:
+    def poll(sid: str, cwd: Optional[str] = None) -> dict:
         state = app.state.sessions.get(sid)
-        if state is not None:
-            # Bump activity so polling alone keeps the session warm.
-            # The skill polls every ~10s; a stuck Claude session
-            # therefore can't accidentally time out under us.
-            state.bump_activity()
-            return _attach_consultancy(app, sid, state.public_dict())
-        # Fall back to disk: maybe the service restarted.
-        disk = _load_session_from_disk(sid)
-        if disk is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"session not found: {sid}",
-            )
-        return disk
+        if state is None:
+            # Evicted after idle (or a restart): rebuild it from disk.
+            state = _reopen_from_disk(app, sid, cwd)
+            if state is None:
+                raise HTTPException(status_code=404,
+                                    detail=_not_found_detail(sid, cwd))
+        # Bump activity so polling alone keeps the session warm.
+        # The skill polls every ~10s; a stuck Claude session
+        # therefore can't accidentally time out under us.
+        state.bump_activity()
+        return _attach_consultancy(app, sid, state.public_dict())
 
     # ----------------------- follow-up --------------------------- #
     # Live-session iteration: spawn a NEW consultation that reuses
@@ -1330,11 +1327,16 @@ def create_app(*, run_council: Optional[RunCouncilFn] = None,
         # Cold path: load from disk.
         cwd_hint = body.get("cwd")
         if not cwd_hint:
-            raise HTTPException(
-                status_code=400,
-                detail=f"session {sid} not in memory; provide cwd "
-                       "to load from disk artifacts.",
-            )
+            # The council index knows where every run lived.
+            found = _find_session_cwd(sid)
+            if found is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"session {sid} not in memory and not in the "
+                           "council index; provide cwd to load from disk "
+                           "artifacts.",
+                )
+            cwd_hint = str(found)
         cwd_path = Path(cwd_hint).resolve()
         if not cwd_path.is_dir():
             raise HTTPException(
@@ -1397,18 +1399,19 @@ def create_app(*, run_council: Optional[RunCouncilFn] = None,
 
     # ----------------------- result ------------------------------ #
     @app.get("/v1/consult/{sid}/result")
-    def result(sid: str) -> dict:
+    def result(sid: str, cwd: Optional[str] = None) -> dict:
         # Prefer the in-memory session for cwd resolution; fall back to
-        # the global registry if the entry was reaped.
+        # the council index (or the caller's cwd) if it was reaped.
+        cwd_hint = cwd
         state = app.state.sessions.get(sid)
         if state is not None:
             cwd = Path(state.cwd)
         else:
-            cwd = _find_session_cwd(sid)
+            cwd = _find_session_cwd(sid, cwd_hint)
             if cwd is None:
                 raise HTTPException(
                     status_code=404,
-                    detail=f"session not found: {sid}",
+                    detail=_not_found_detail(sid, cwd_hint),
                 )
         sdir = storage.session_dir(cwd, sid)
         summary_path = sdir / storage.SUMMARY_FILENAME
@@ -1449,7 +1452,9 @@ def create_app(*, run_council: Optional[RunCouncilFn] = None,
         entries = sessions_index.list_recent(p, limit=limit)
         return {
             "cwd": str(p),
-            "sessions": [asdict(e) for e in entries],
+            # ``sid`` too: status / result / follow-up all say ``sid``.
+            "sessions": [{**asdict(e), "sid": e.session_id}
+                         for e in entries],
         }
 
     # ----------------------- config ------------------------------ #
@@ -2074,13 +2079,17 @@ def _resolve_parent_for_follow_up(
             log.info("reopened session %s in place (was closed)", sid)
         return state
 
-    # Not in memory — disk fallback.
+    # Not in memory — disk fallback. The council index knows the cwd of
+    # every run, so a hint is needed only for a council it never saw.
     if not cwd_hint:
+        reopened = _reopen_from_disk(app, sid)
+        if reopened is not None:
+            return reopened
         from fastapi import HTTPException
         raise HTTPException(
             status_code=400,
-            detail=f"session {sid} not in memory; provide cwd to "
-                   "load it from disk artifacts.",
+            detail=f"session {sid} not in memory and not in the council "
+                   "index; provide cwd to load it from disk artifacts.",
         )
     cwd_path = Path(cwd_hint).resolve()
     if not cwd_path.is_dir():
@@ -2185,13 +2194,8 @@ def _resolve_consultancy_root(
     None when neither the session nor its root can be located.
     """
     state = app.state.sessions.get(sid)
-    if state is None and cwd_hint:
-        cwd_path = Path(cwd_hint).resolve()
-        if cwd_path.is_dir():
-            state = _load_session_from_artifacts(sid, cwd_path)
-            if state is not None:
-                with app.state.sessions_lock:
-                    app.state.sessions.setdefault(sid, state)
+    if state is None:
+        state = _reopen_from_disk(app, sid, cwd_hint)
     if state is None:
         return None
     root_sid = _consultancy_root_sid(state)
@@ -2444,18 +2448,59 @@ def _reaper_tick(app) -> None:
     sweep_sandbox_views(app)
 
 
-def _load_session_from_disk(sid: str) -> Optional[dict]:
-    """Locate a session on disk by scanning the global registry. We
-    don't track every project the service has ever served, so this is
-    best-effort: the CLI normally passes the right cwd via /v1/sessions."""
-    return None  # disk fallback only matters when we know the cwd
+def _find_session_cwd(sid: str,
+                      cwd_hint: Optional[str] = None) -> Optional[Path]:
+    """The project a session ran in, for one the engine no longer holds
+    in memory (the reaper evicts a session ~1 h after its last poll).
 
-
-def _find_session_cwd(sid: str) -> Optional[Path]:
-    """Without a cwd hint we can't locate a session, so we return None
-    here. The CLI's /result call always has the cwd in scope and will
-    not actually rely on this path."""
+    The host-wide council index records every run's cwd, so it answers
+    without a hint; ``cwd_hint`` (the caller's directory) is the fallback
+    for a council the index never saw. Only a directory that holds the
+    session's ``metadata.json`` counts. Until 2026-12-04 this was a stub
+    returning None, so status / result answered 404 "session not found"
+    for every evicted session while it sat intact on disk (RomulusAI
+    #2518)."""
+    from consultants.server import council_index
+    candidates: list[str] = []
+    try:
+        row = council_index.get(sid)
+    except Exception:  # pragma: no cover — the index never fails a read
+        row = None
+    if row and row.get("cwd"):
+        candidates.append(row["cwd"])
+    if cwd_hint:
+        candidates.append(cwd_hint)
+    for c in candidates:
+        try:
+            p = Path(c).resolve()
+        except (OSError, RuntimeError):
+            continue
+        if (storage.session_dir(p, sid) / storage.METADATA_FILENAME).is_file():
+            return p
     return None
+
+
+def _reopen_from_disk(app, sid: str,
+                      cwd_hint: Optional[str] = None) -> Optional["SessionState"]:
+    """Rebuild an evicted session from its artifacts and register it, so
+    status, result and follow-up see the same session. None when it
+    cannot be found on disk."""
+    cwd = _find_session_cwd(sid, cwd_hint)
+    if cwd is None:
+        return None
+    state = _load_session_from_artifacts(sid, cwd)
+    if state is None:
+        return None
+    with app.state.sessions_lock:
+        return app.state.sessions.setdefault(sid, state)
+
+
+def _not_found_detail(sid: str, cwd_hint: Optional[str]) -> str:
+    where = "the council index"
+    if cwd_hint:
+        where += f" or under {cwd_hint}"
+    return (f"session not found: {sid} (not in memory, and no "
+            f"metadata.json for it in {where})")
 
 
 def _config_snapshot(cfg: cc.ConsultantsConfig) -> dict:
