@@ -130,14 +130,24 @@ names: two sessions both renamed `opencoti-mac` get `opencoti-mac` and
 Whether the holder is running is decided by its **Claude Code process**,
 recorded in the registry as pid + start time (a pid alone is reused; the
 start time proves it is the same process). `run.py` finds it by walking
-up from the hook to the nearest `claude` / `claude.exe` (or the node
-process running `@anthropic-ai/claude-code`), via `/proc` on Linux and a
-Toolhelp snapshot on Windows. The holder's alias is taken over only when:
+up from the hook to the nearest `claude` / `claude.exe`, a versioned
+binary under `…/claude/versions/` (what a background job runs), or the
+node process running `@anthropic-ai/claude-code`, via `/proc` on Linux
+and a Toolhelp snapshot on Windows. The holder's alias is taken over
+only when:
 
 - its process has ended — a crash, or a session closed without
   `SessionEnd`;
 - it is this same process — `/clear` starts a new session id in the same
   Claude Code, which inherits its alias;
+- its conversation was **parked into a background job**: Claude Code can
+  move a running conversation into a job of its own (`claude bg-pty-host`
+  → `versions/<v> --fork-session --resume`), leaving the old window
+  process alive as a view onto it. The window's
+  `~/.claude/sessions/<pid>.json` then says `parkedJobId: J` and the
+  job's says `kind: "bg"`, `jobId: J`. A parked window holds no alias, so
+  the job takes it at its next mailbox operation, and the mail addressed
+  to it with it (backup_models #2557);
 - it is an older row with no process recorded and was last seen more than
   two hours ago.
 

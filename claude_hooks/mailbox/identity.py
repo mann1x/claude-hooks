@@ -174,8 +174,14 @@ def _is_claude(name: str, cmdline: str = "") -> bool:
     base = os.path.basename(name or "").lower()
     if base in ("claude", "claude.exe"):
         return True
-    first = os.path.basename((cmdline.split() or [""])[0]).lower()
+    head = (cmdline.split() or [""])[0]
+    first = os.path.basename(head).lower()
+    # A background job runs the versioned binary itself
+    # (``~/.local/share/claude/versions/2.1.335``, comm ``2.1.335``) under
+    # a ``claude bg-pty-host``; missing it made the pty host the session's
+    # process, which has no session file.
     return (first in ("claude", "claude.exe")
+            or "/claude/versions/" in head.replace("\\", "/").lower()
             or "@anthropic-ai/claude-code" in cmdline)
 
 
@@ -287,6 +293,31 @@ def _proc_ticks(pid: int) -> Optional[str]:
         return None
 
 
+def _session_record(pid: int, started=None) -> Optional[dict]:
+    """``~/.claude/sessions/<pid>.json`` when it is provably the record of
+    the process ``pid`` that started at ``started`` — ``procStart`` equal
+    to its start ticks on Linux, else ``startedAt`` within a minute of its
+    start time — or None. A crashed process leaves its file behind for the
+    next owner of the pid."""
+    try:
+        with open(_sessions_dir() / f"{int(pid)}.json",
+                  encoding="utf-8") as fh:
+            rec = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(rec, dict) or rec.get("pid") not in (pid, str(pid)):
+        return None
+    ticks = _proc_ticks(int(pid)) if os.name != "nt" else None
+    if rec.get("procStart") is not None and ticks is not None:
+        return rec if str(rec["procStart"]) == ticks else None
+    at = rec.get("startedAt")
+    if isinstance(at, (int, float)) and started is not None:
+        lag = at / 1000.0 - float(started)
+        if -_START_SLACK_S <= lag <= _SESSION_FILE_SLACK_S:
+            return rec
+    return None
+
+
 def live_session_id(client=None) -> Optional[str]:
     """The session the Claude Code process ``client`` (``(pid, start
     time)``, default :func:`client_process`) is running now, or None.
@@ -296,35 +327,67 @@ def live_session_id(client=None) -> Optional[str]:
     first session's id through every ``/clear`` and resume after it,
     while Bash children get the current one. Claude Code rewrites
     ``~/.claude/sessions/<pid>.json`` on every session change, so that
-    file is the live answer. It is trusted only when it is provably this
-    process's — ``procStart`` equal to its start ticks on Linux, else
-    ``startedAt`` within a minute of its start time — since a crashed
-    process leaves its file behind for the next owner of the pid.
+    file is the live answer, trusted only through :func:`_session_record`.
     """
     if client is None:
         client = client_process()
     if not client:
         return None
-    pid, started = int(client[0]), client[1]
+    rec = _session_record(int(client[0]), client[1])
+    sid = (rec or {}).get("sessionId")
+    return sid if isinstance(sid, str) and sid else None
+
+
+def parked_job(pid, started) -> Optional[str]:
+    """The background job id this process's conversation was parked into
+    (its session file's ``parkedJobId``), or None.
+
+    Claude Code can move a running conversation into a background job
+    (``claude bg-pty-host`` → ``versions/<v> --fork-session --resume``):
+    the old window process lives on as a view onto it and its file says
+    ``parkedJobId``, while the conversation now runs in the job's process
+    (``kind: "bg"``, ``jobId``). The window holds no session any more."""
+    if not pid:
+        return None
+    rec = _session_record(int(pid), started)
+    job = (rec or {}).get("parkedJobId")
+    return job if isinstance(job, str) and job else None
+
+
+def parked_predecessors(client=None) -> list[tuple[int, float, str]]:
+    """``[(pid, start time, session id)]`` of the live processes whose
+    conversation the background job ``client`` now runs: those whose
+    session file names this job's ``jobId`` as ``parkedJobId``. Empty for
+    an ordinary session. Their mailbox alias and resource claims are this
+    job's (backup_models #2557)."""
+    from claude_hooks._proc import process_start_time
+    if client is None:
+        client = client_process()
+    if not client:
+        return []
+    me = _session_record(int(client[0]), client[1]) or {}
+    job = me.get("jobId")
+    if me.get("kind") != "bg" or not isinstance(job, str) or not job:
+        return []
+    out = []
     try:
-        with open(_sessions_dir() / f"{pid}.json", encoding="utf-8") as fh:
-            rec = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(rec, dict) or rec.get("pid") not in (pid, str(pid)):
-        return None
-    sid = rec.get("sessionId")
-    if not isinstance(sid, str) or not sid:
-        return None
-    ticks = _proc_ticks(pid) if os.name != "nt" else None
-    if rec.get("procStart") is not None and ticks is not None:
-        return sid if str(rec["procStart"]) == ticks else None
-    at = rec.get("startedAt")
-    if isinstance(at, (int, float)) and started is not None:
-        lag = at / 1000.0 - float(started)
-        if -_START_SLACK_S <= lag <= _SESSION_FILE_SLACK_S:
-            return sid
-    return None
+        files = sorted(_sessions_dir().glob("*.json"))
+    except OSError:
+        return []
+    for f in files:
+        try:
+            pid = int(f.stem)
+        except ValueError:
+            continue
+        if pid == int(client[0]):
+            continue
+        started = process_start_time(pid)
+        if started is None:
+            continue
+        rec = _session_record(pid, started)
+        if rec and rec.get("parkedJobId") == job:
+            out.append((pid, started, str(rec.get("sessionId") or "")))
+    return out
 
 
 def same_process(a_pid, a_started, b_pid, b_started) -> bool:
@@ -355,7 +418,10 @@ def holder_alive(row: dict, *, host: str, now_ts: float) -> bool:
         return True
     pid, started = row.get("client_pid"), row.get("client_started")
     if pid and started is not None:
-        return process_alive(pid, started)
+        # A window whose conversation was parked into a background job is
+        # a view, not a holder: the job takes the alias (#2557).
+        return (process_alive(pid, started)
+                and parked_job(pid, started) is None)
     seen = row.get("last_seen")
     if seen is None:
         return False

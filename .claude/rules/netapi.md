@@ -1,6 +1,6 @@
 ---
 description: claude-hooks-api — the resource manager served over HTTPS to LAN hubs, paired with a password
-globs: claude_hooks/netapi/**,bin/claude-hooks-api,bin/claude-hooks-api.cmd,systemd/claude-hooks-api.service,tests/test_netapi.py,docs/netapi.md,docs/agents-api-guide.md
+globs: claude_hooks/netapi/**,claude_hooks/mailbox/inbox_socket.py,bin/claude-hooks-api,bin/claude-hooks-api.cmd,systemd/claude-hooks-api.service,tests/test_netapi.py,tests/test_netapi_mail.py,docs/netapi.md,docs/agents-api-guide.md
 ---
 
 - `claude-hooks-api` (`claude_hooks/netapi/`: `server.py`, `pairing.py`, `certs.py`, `cli.py`) serves the resource manager to the Cerebriline hubs, so unattended agents claim machines the same way Claude sessions do. There is one manager per mesh, on the host that reaches the store. Reference: `docs/netapi.md`; agent usage: `docs/agents-api-guide.md`.
@@ -16,6 +16,6 @@ globs: claude_hooks/netapi/**,bin/claude-hooks-api,bin/claude-hooks-api.cmd,syst
   claude-hooks-api pairing show     # open/closed, paired hubs, scopes, last use
   claude-hooks-api cert rotate      # make the next certificate; then cert switch + restart
   ```
-- Mail (M1, `claude_hooks/netapi/mail.py`, scope `mail`) goes through `MailboxStore` only: an agent is a durable alias with `owner = hub:<hub_id>` (from the token), and every call acts as one (`from` / `as`, `MailRoutes._as()`), never as a session. `client_msg_id` (column on `session_messages`, `MailboxStore.sent_with_client_id()`) makes a resend return the first send's ids. `/v1/mail/wait` returns undelivered, unread mail without bodies (`undelivered()`); `/v1/mail/delivered` stamps `delivered_at` (`mark_delivered()`, only the hub's own mail) — never reuse the mailbox ack for it (it needs a read and is a note to the sender). Both columns come from `schema.ADDED_MESSAGE_COLUMNS` through `missing_columns(…, table)`.
+- Mail (M1, `claude_hooks/netapi/mail.py`, scope `mail`) goes through `MailboxStore` only: an agent is a durable alias with `owner = hub:<hub_id>` (from the token), and every call acts as one (`from` / `as`, `MailRoutes._as()`), never as a session. `client_msg_id` (column on `session_messages`, `MailboxStore.sent_with_client_id()`) makes a resend return the first send's ids. `/v1/mail/wait` returns undelivered, unread mail without bodies (`undelivered()`); `/v1/mail/delivered` stamps `delivered_at` (`mark_delivered()`, only the hub's own mail; another hub's ids are refused with `403`) — never reuse the mailbox ack for it (it needs a read and is a note to the sender). Both columns come from `schema.ADDED_MESSAGE_COLUMNS` through `missing_columns(…, table)`.
 - Waking a session on the server's host: `run.py` publishes `CLAUDE_CODE_MESSAGING_SOCKET` / `_TOKEN` to `~/.claude/claude-hooks-inbox/<client pid>.json` (0700 dir, 0600 file; `CLAUDE_HOOKS_INBOX_DIR` overrides, `tests/conftest.py` isolates it) via `claude_hooks/mailbox/inbox_socket.py`; `wake()` posts only to a record whose pid and start time match the registry row's live process. Never put the socket or token in the registry or any served record.
 - Tests: `tests/test_netapi.py`, `tests/test_netapi_mail.py`.

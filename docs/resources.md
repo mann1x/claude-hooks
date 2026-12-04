@@ -212,6 +212,15 @@ caller's Claude Code process can be extended and released under any earlier
 id, and it is re-stamped with the live id when that happens or at the next
 SessionStart.
 
+A conversation Claude Code **parks into a background job** moves to a new
+process: the old window lives on as a view, its session file saying
+`parkedJobId: J`, and the job's file says `kind: "bg"`, `jobId: J`. The
+job's first hook that sees the link (SessionStart, or the renewal on
+UserPromptSubmit / Stop) hands every claim following the window to the job's
+process and session id (`ResourceStore.hand_over()`, event `adopted … from
+parked process`), once per window and job. Closing the window then releases
+nothing; the job's own exit or SessionEnd does (backup_models #2557).
+
 Other hosts cannot see that process, so they trust a **lease**
 (`--lease`, default 30 min) that the holder's host renews from its hooks
 (once a minute at most), its waiters, `run` wrappers, and the hook
@@ -228,7 +237,8 @@ Every grant, release, expiry and holder exit is logged
 
 - **SessionStart**: hand the process's claims to the new session id, then
   one line on how to claim, plus what is held and queued.
-- **UserPromptSubmit / Stop**: renew this host's claims (throttled).
+- **UserPromptSubmit / Stop**: take over a parked window's claims (above),
+  then renew this host's claims (throttled).
 - **SessionEnd**: release the session's claims, except `run` jobs. Not on
   `/clear` or resume (reason `clear` / `resume`): the process goes on, and
   its claims with it.

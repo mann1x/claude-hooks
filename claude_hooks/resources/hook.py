@@ -79,6 +79,35 @@ HOWTO = ("Resources: before using a shared host, GPU, pod or the cloud "
          "queue, postponing it — only when the operator authorized it.")
 
 
+def hand_over_parked(*, event: dict, store=None) -> int:
+    """When this session is a background job Claude Code parked a
+    conversation into, take over the claims that followed the old window
+    process (``identity.parked_predecessors``), once per (window, job):
+    closing the window would otherwise release them under running jobs
+    (backup_models #2557). Soft-fail; returns the claims moved."""
+    sid = event.get("session_id") or ""
+    client = event.get("claude_client")
+    if not sid or not client:
+        return 0
+    try:
+        from claude_hooks.mailbox.identity import parked_predecessors
+        preds = parked_predecessors((int(client[0]), client[1]))
+        moved = 0
+        for pid, started, _old_sid in preds:
+            mark = _state_dir() / f"handover-{pid}-{int(client[0])}"
+            if mark.exists():
+                continue
+            st = store or _store()
+            moved += len(st.hand_over(pid, started, session_id=sid,
+                                      pid=int(client[0]),
+                                      pid_started=client[1]))
+            mark.touch()
+        return moved
+    except Exception:
+        log.debug("resources: parked hand-over failed", exc_info=True)
+        return 0
+
+
 def session_block(*, event: dict, config: Optional[dict] = None) -> str:
     if not enabled(config):
         return ""
@@ -90,6 +119,7 @@ def session_block(*, event: dict, config: Optional[dict] = None) -> str:
             # After /clear or resume the process's claims carry the
             # session id it had before; they are this session's.
             st.adopt(sid, int(client[0]), client[1])
+            hand_over_parked(event=event, store=st)
         outs, _, _ = st.status()
     except Exception as e:
         log.debug("resources: status failed", exc_info=True)
@@ -118,6 +148,7 @@ def touch(*, event: dict, config: Optional[dict] = None,
     host. The settle inside drops claims whose holder has exited."""
     if not enabled(config):
         return 0
+    hand_over_parked(event=event)
     now = time.time() if now is None else now
     stamp = _state_dir() / "renewed"
     try:

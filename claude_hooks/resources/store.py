@@ -630,6 +630,45 @@ class ResourceStore:
 
         return self._run(go)
 
+    def hand_over(self, from_pid: int, from_started: Optional[float], *,
+                  session_id: str, pid: int,
+                  pid_started: Optional[float]) -> list[Claim]:
+        """Give every live claim on this host that follows the process
+        ``from_pid`` to the process ``pid`` and its ``session_id``.
+
+        For a conversation Claude Code parked into a background job
+        (``identity.parked_predecessors``): the claims followed the old
+        window process, so closing that window released them under
+        running jobs, and the job — the live conversation — was a
+        stranger to them (backup_models #2557). Returns the claims moved.
+        """
+        if not from_pid or not pid or not session_id:
+            return []
+
+        def go(cur):
+            live, _, _ = self._settle(cur)
+            moved = []
+            for c in live:
+                if c.host != self.host or not _same_process(
+                        c, from_pid, from_started):
+                    continue
+                cur.execute(self._q(
+                    "UPDATE resource_claims SET pid = ?, pid_started = ?, "
+                    "session_id = ? WHERE id = ?"),
+                    (pid, pid_started, session_id, c.id))
+                old = c.session_id
+                c.pid, c.pid_started, c.session_id = pid, pid_started, \
+                    session_id
+                self._event(cur, c, "adopted",
+                            f"from parked process {from_pid} "
+                            f"(session {old[:8] or '-'})")
+                moved.append(c)
+            if moved:
+                self._notify(cur)
+            return moved
+
+        return self._run(go)
+
     def release(self, claim_ids: Iterable[str] = (), *,
                 session_id: str = "", resources: Iterable[str] = (),
                 force: bool = False, event: str = "released",
