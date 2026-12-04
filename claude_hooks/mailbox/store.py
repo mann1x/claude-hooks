@@ -1246,13 +1246,19 @@ class MailboxStore:
             self._rows(cur, cols))[1])
 
     def mark_delivered(self, ids: Sequence[int],
-                       mailboxes: Sequence[tuple]) -> list[int]:
-        """Stamp ``delivered_at`` on those of ``ids`` addressed to the
-        given mailboxes and not yet stamped; return the ids stamped. An id
-        that is someone else's mail is left alone, as :meth:`read` does."""
-        ids = [int(i) for i in ids]
-        if not ids or not mailboxes:
-            return []
+                       mailboxes: Sequence[tuple]) -> dict:
+        """Stamp ``delivered_at`` on ``ids`` when every one is mail for
+        the given mailboxes. Returns ``{"stamped", "already", "foreign"}``:
+        ``foreign`` (someone else's mail, or no such id) stamps nothing at
+        all, so one hub can never hide another's mail; ``already`` is the
+        caller's own mail confirmed before (a repeat is not an error)."""
+        ids = list(dict.fromkeys(int(i) for i in ids))
+        out = {"stamped": [], "already": [], "foreign": []}
+        if not ids:
+            return out
+        if not mailboxes:
+            out["foreign"] = ids
+            return out
         self.ensure_schema()
         to, params = self._to_any(mailboxes)
         marks = ", ".join("?" for _ in ids)
@@ -1262,20 +1268,26 @@ class MailboxStore:
             try:
                 with _cursor(conn) as cur:
                     cur.execute(self._q(
-                        f"SELECT id FROM session_messages WHERE id IN "
-                        f"({marks}) AND {to} AND delivered_at IS NULL"),
+                        f"SELECT id, delivered_at FROM session_messages "
+                        f"WHERE id IN ({marks}) AND {to}"),
                         tuple(ids + params))
-                    hit = [int(r[0]) for r in cur.fetchall()]
-                    if hit:
+                    mine = {int(r[0]): r[1] for r in cur.fetchall()}
+                    out["foreign"] = [i for i in ids if i not in mine]
+                    out["already"] = [i for i in ids
+                                      if mine.get(i) is not None]
+                    hit = [i for i in ids if i in mine and mine[i] is None]
+                    if hit and not out["foreign"]:
                         m = ", ".join("?" for _ in hit)
                         cur.execute(self._q(
                             "UPDATE session_messages SET delivered_at = ? "
-                            f"WHERE id IN ({m})"), tuple([now] + hit))
+                            f"WHERE id IN ({m}) AND delivered_at IS NULL"),
+                            tuple([now] + hit))
+                        out["stamped"] = hit
                 conn.commit()
             except Exception:
                 self._rollback(conn)
                 raise
-        return hit
+        return out
 
     def _recent_identical(self, *, from_alias: str, from_host: str,
                           subject: str, body: str,

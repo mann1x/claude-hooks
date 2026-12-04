@@ -352,6 +352,10 @@ class MailRoutes:
     def delivered(self, body: dict, hub) -> dict:
         boxes = self._boxes({"as": body.get("as")}, hub)
         ids = self._ids(body)
-        done = self.store.mark_delivered(ids, boxes)
-        return {"delivered": done,
-                "not_yours_or_already": [i for i in ids if i not in done]}
+        res = self.store.mark_delivered(ids, boxes)
+        if res["foreign"]:
+            raise self.Err(403, "not_your_mail",
+                           "not mail for this hub's aliases (or no such "
+                           f"id): {res['foreign']}; nothing was marked",
+                           extra={"foreign": res["foreign"]})
+        return {"delivered": res["stamped"], "already": res["already"]}

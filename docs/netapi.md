@@ -164,11 +164,13 @@ host → `409 refused`).
 | `POST /v1/mail/read` `{as, ids}` | bodies; marks them read |
 | `POST /v1/mail/ack` `{as, id(s), note}` | the reply note the sender sees (needs the mail read) |
 | `GET /v1/mail/wait?as=&as=&timeout=60` | the hub's bridge: undelivered, unread mail of the named aliases (none named = all of the hub's), at once or as it arrives, never bodies |
-| `POST /v1/mail/delivered` `{ids, as?}` | stamp `delivered_at` once the hub has committed the mail (its event ingest) |
+| `POST /v1/mail/delivered` `{ids, as?}` | stamp `delivered_at` once the hub has committed the mail (its event ingest); `already` lists ids confirmed before. Any id that is not mail for this hub's aliases (or does not exist) → `403 not_your_mail` with `foreign`, and nothing is stamped |
 
 - **Delivery is at least once.** `wait` keeps returning a message until
   `delivered` stamps it (or someone reads it), so a hub that dies between
-  the two gets it again; the hub's mail-id dedupe makes it once.
+  the two gets it again; the hub's mail-id dedupe makes it once. Mail ids
+  are never reused (`BIGSERIAL` / SQLite `AUTOINCREMENT`, kept through
+  expiry and cleanup), so a hub may key on them across restarts.
   `delivered_at` is a column of its own: the mailbox ack needs a read and is
   a note to the sender, so it cannot also mean "the hub has it".
 - **Waking a session.** Mail to a session on this server's host is pushed

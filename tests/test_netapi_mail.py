@@ -196,6 +196,8 @@ class TestBridge:
         assert [x["id"] for x in w2["messages"]] == [mid]
         status, d, _ = h.call("POST", "/v1/mail/delivered", {"ids": [mid]})
         assert status == 200 and d["delivered"] == [mid]
+        status, d, _ = h.call("POST", "/v1/mail/delivered", {"ids": [mid]})
+        assert status == 200 and d["delivered"] == [] and d["already"] == [mid]
         t0 = time.monotonic()
         _, w3, _ = h.call("GET", "/v1/mail/wait?timeout=0.3")
         assert w3["event"] == "timeout" and time.monotonic() - t0 >= 0.25
@@ -231,8 +233,20 @@ class TestBridge:
                         from_host="solidpc")["ids"][0]
         _, w, _ = b.call("GET", "/v1/mail/wait?timeout=0")
         assert w["messages"] == []
-        _, d, _ = b.call("POST", "/v1/mail/delivered", {"ids": [mid]})
-        assert d["delivered"] == [] and d["not_yours_or_already"] == [mid]
+        own = mail.send("two@pandorum", "s", "b", from_alias="x",
+                        from_host="solidpc")["ids"][0]
+        # One foreign id refuses the whole request: nothing is stamped.
+        status, d, _ = b.call("POST", "/v1/mail/delivered",
+                              {"ids": [own, mid]})
+        assert status == 403 and d["error"]["code"] == "not_your_mail"
+        assert d["foreign"] == [mid]
+        _, w, _ = b.call("GET", "/v1/mail/wait?timeout=0")
+        assert [m["id"] for m in w["messages"]] == [own]
+        status, d, _ = b.call("POST", "/v1/mail/delivered",
+                              {"ids": [999999]})
+        assert status == 403
+        _, w, _ = a.call("GET", "/v1/mail/wait?timeout=0")
+        assert [m["id"] for m in w["messages"]] == [mid]
         _, r, _ = b.call("POST", "/v1/mail/read", {"as": "two", "ids": [mid]})
         assert r["messages"] == []
 
