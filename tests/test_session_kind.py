@@ -36,7 +36,7 @@ class TestPredicate:
         assert not session_kind.is_subprocess(INTERACTIVE)
 
     def test_spawned_claude_p_is(self):
-        assert session_kind.subprocess_reason(SPAWNED) == "CLAUDE_CODE_SESSION_ATTENDED=0"
+        assert session_kind.subprocess_reason(SPAWNED) == "CLAUDE_CODE_ENTRYPOINT=sdk-cli"
 
     @pytest.mark.parametrize("entry", ["sdk-cli", "sdk-ts", "sdk-py", "SDK-CLI"])
     def test_sdk_entrypoints_alone_are_enough(self, entry):

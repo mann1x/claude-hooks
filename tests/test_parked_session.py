@@ -25,6 +25,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from claude_hooks._proc import process_start_time  # noqa: E402
+from claude_hooks import session_kind  # noqa: E402
 from claude_hooks.mailbox import identity  # noqa: E402
 from claude_hooks.resources import api, hook  # noqa: E402
 from claude_hooks.resources.model import parse_item  # noqa: E402
@@ -101,6 +102,37 @@ class TestParkLink:
     def test_live_session_id_reads_the_job_file(self):
         park()
         assert identity.live_session_id((JOB, JOB_STARTED)) == "job-sid"
+
+
+BG_HOOK_ENV = {"CLAUDE_CODE_ENTRYPOINT": "cli",
+               "CLAUDE_CODE_SESSION_ATTENDED": "0"}
+
+
+class TestHooksRunInTheJob:
+    """Claude Code gives a background job's children ATTENDED=0 (no
+    terminal attached); the gate took that for a spawned `claude -p` and
+    the parked conversation ran with no hooks at all."""
+
+    def test_a_background_job_keeps_its_hooks(self):
+        park()
+        client = (JOB, JOB_STARTED)
+        assert session_kind.background_job(client)
+        assert not session_kind.is_subprocess(BG_HOOK_ENV, client=client)
+
+    def test_unattended_without_a_bg_session_file_is_still_gated(self):
+        session_file(JOB, "job-sid", kind="interactive")
+        assert session_kind.is_subprocess(BG_HOOK_ENV,
+                                          client=(JOB, JOB_STARTED))
+
+    def test_no_session_file_is_still_gated(self):
+        assert session_kind.is_subprocess(BG_HOOK_ENV,
+                                          client=(JOB, JOB_STARTED))
+
+    def test_claude_p_inside_a_job_is_still_gated(self):
+        park()
+        env = {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli",
+               "CLAUDE_CODE_SESSION_ATTENDED": "0"}
+        assert session_kind.is_subprocess(env, client=(JOB, JOB_STARTED))
 
 
 class MailboxTests(StoreHarness):

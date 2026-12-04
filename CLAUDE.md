@@ -897,7 +897,9 @@ The 4 methods a provider must implement (`detect`, `verify`, `recall`,
    read its mail. The check lives in `run.py`, not the dispatcher,
    because the daemon that may serve an event has its own environment.
    `CLAUDE_CODE_CHILD_SESSION` is not a signal (the parent exports it to
-   its own tool shells). Opt out with `hooks.run_in_subprocesses: true`.
+   its own tool shells). A background job (a conversation Claude Code
+   parked; its session file says `kind: "bg"`) also gives its hooks
+   `ATTENDED=0` but keeps them (`session_kind.background_job()`). Opt out with `hooks.run_in_subprocesses: true`.
 
 5. **Experimental DB-backed scaffolds**: `pgvector` and `sqlite_vec`
    providers exist as scaffolds (registered in REGISTRY but disabled
