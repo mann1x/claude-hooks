@@ -62,6 +62,14 @@ DEFAULTS = {
     "decision_min_score": 0.56,
     "decision_capture": True,
     "session_decisions": 6,
+    # ch-37: with the reranker on (``reranker.enabled``), decisions are
+    # fetched from a wider pool (``decision_rerank_pool`` above
+    # ``decision_rerank_min_score``) and the reranker picks the top
+    # ``decision_k`` above ``decision_rerank_floor``. Off until measured.
+    "decision_rerank": False,
+    "decision_rerank_pool": 12,
+    "decision_rerank_min_score": 0.45,
+    "decision_rerank_floor": 0.1,
 }
 
 _MENTION = re.compile(r"(?<![\w-])([a-z][a-z0-9]{0,7})-(\d{1,6})(?![\w-])",
@@ -289,7 +297,8 @@ def prompt_block(*, event: dict, config: dict, providers) -> str:
             for score, row in ranked[:int(s["recall_k"])]:
                 parts.append(f"- {row_line(row)} ({score:.2f})")
             if vec and s["decisions"]:
-                found = decision_hits(svc, vec, s)
+                found = decision_hits(svc, vec, s, query=prompt,
+                                      config=config)
         except StopIteration:
             pass
         except Exception:
@@ -305,18 +314,34 @@ def prompt_block(*, event: dict, config: dict, providers) -> str:
 DECISIONS_HEAD = "**Decisions on record related to this prompt:**\n"
 
 
-def decision_hits(svc, vec, s: dict) -> list[str]:
+def decision_hits(svc, vec, s: dict, *, query: str = "",
+                  config: Optional[dict] = None) -> list[str]:
     """Decision lines of this project scoring at least
-    ``decision_min_score`` against ``vec``, as bullets."""
+    ``decision_min_score`` against ``vec``, as bullets. With
+    ``decision_rerank`` and the reranker answering, a wider pool is
+    reranked against ``query`` instead (ch-37); the bullet then shows the
+    reranker's probability."""
+    from claude_hooks import reranker
+    k = int(s["decision_k"])
+    rerank = bool(s.get("decision_rerank") and query
+                  and reranker.available(config))
     try:
         hits = svc.index.similar_decisions(
             vec, svc.embed_model, project=svc.project,
-            k=int(s["decision_k"]))
+            k=int(s["decision_rerank_pool"]) if rerank else k)
     except Exception:
         log.info("tasks: decision recall skipped", exc_info=True)
         return []
+    if rerank:
+        pool = [(score, row) for score, row in hits
+                if score >= float(s["decision_rerank_min_score"])]
+        ranked = reranker.order(
+            query, pool, lambda t: f"{t[1].get('task_id', '')}: {t[1].get('text', '')}",
+            config, k=k, floor=float(s["decision_rerank_floor"]))
+        if ranked is not None:
+            return [decisions.show(row, prob) for (_, row), prob in ranked]
     floor = float(s["decision_min_score"])
-    return [decisions.show(row, score) for score, row in hits
+    return [decisions.show(row, score) for score, row in hits[:k]
             if score >= floor]
 
 
@@ -338,7 +363,8 @@ def pre_ask_block(*, event: dict, config: dict, providers) -> str:
         if not (svc.initialised and svc.index is not None and svc.embedder):
             return ""
         vec = svc.embedder(query[:2000])
-        found = decision_hits(svc, vec, s) if vec else []
+        found = decision_hits(svc, vec, s, query=query,
+                              config=config) if vec else []
     except Exception:
         log.info("tasks: pre-ask decision check skipped", exc_info=True)
         return ""

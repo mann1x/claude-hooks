@@ -232,6 +232,10 @@ def run_recall(
     scope_cfg = project_scope_settings(hook_cfg)
     if scope_cfg["enabled"]:
         over_fetch = max(over_fetch, int(scope_cfg["over_fetch_factor"]))
+    # ch-37: with the reranker on, each provider keeps a pool of
+    # candidates through steps 1-2 and the reranker picks the top k.
+    rr_cfg = rerank_settings(hook_cfg, config)
+    pool_n = int(rr_cfg["pool"]) if rr_cfg["enabled"] else 0
 
     from claude_hooks._parallel import parallel_map
 
@@ -239,7 +243,7 @@ def run_recall(
         pcfg = (config.get("providers") or {}).get(provider.name) or {}
         k = int(pcfg.get("recall_k", 5))
         fetch_k = k * over_fetch
-        mems = provider.recall(query, k=fetch_k)
+        mems = provider.recall(query, k=max(fetch_k, pool_n))
         for m in mems or []:
             m.source_provider = provider.name
         filtered = _apply_metadata_filter(
@@ -247,7 +251,7 @@ def run_recall(
         ) if filter_enabled else list(mems or [])
         if scope_cfg["enabled"]:
             filtered = rank_by_project(filtered, provider, scope_cfg, cwd=cwd)
-        return (provider.name, filtered[:k])
+        return (provider.name, filtered[:max(k, pool_n)])
 
     raw_hits_by_provider: dict[str, list[Memory]] = {}
     raw_results = parallel_map(
@@ -334,8 +338,18 @@ def run_recall(
                     if key and key not in seen:
                         existing.append(m)
                         seen.add(key)
-                # Cap at recall_k after merge so we don't balloon the context.
-                hits_by_provider[name] = existing[:k]
+                # Cap at recall_k after merge so we don't balloon the
+                # context (at the pool when the reranker picks later).
+                hits_by_provider[name] = existing[:max(k, pool_n)]
+
+    # --- Step 2b: rerank each provider's pool (ch-37) ---
+    if pool_n:
+        for provider in active:
+            pool = hits_by_provider.get(provider.name) or []
+            if pool:
+                pcfg = (config.get("providers") or {}).get(provider.name) or {}
+                hits_by_provider[provider.name] = rerank_pool(
+                    query, pool, int(pcfg.get("recall_k", 5)), rr_cfg, config)
 
     # --- Step 3: Assemble blocks + decay list ---
     blocks: list[str] = []
@@ -487,6 +501,42 @@ PROJECT_SCOPE_DEFAULTS = {
     "min_similarity": 0.55,
     "over_fetch_factor": 3,
 }
+
+
+#: The reranker over recall candidates (ch-37), off until measured on
+#: our own prompts. ``pool``: candidates per provider it sees; ``floor``:
+#: a probability under which a hit is dropped (jina's top out near 0.78,
+#: so keep it low: it orders well and gates poorly).
+RERANK_DEFAULTS = {"enabled": False, "pool": 15, "floor": 0.05}
+
+
+def rerank_settings(hook_cfg: dict, config: Optional[dict] = None) -> dict:
+    """``hooks.<hook>.rerank``, on only when the ``reranker`` is too."""
+    raw = hook_cfg.get("rerank")
+    if isinstance(raw, bool):
+        raw = {"enabled": raw}
+    out = {**RERANK_DEFAULTS, **(raw or {})}
+    if out["enabled"]:
+        from claude_hooks import reranker
+        out["enabled"] = reranker.available(config)
+    return out
+
+
+def rerank_pool(query: str, pool: list, k: int, rr: dict,
+                config: Optional[dict]) -> list:
+    """The top ``k`` of ``pool`` by the reranker, each with its
+    probability in ``metadata["_rerank"]``; the pool's own first ``k``
+    when the reranker does not answer."""
+    from claude_hooks import reranker
+    ranked = reranker.order(query, pool, lambda m: m.text, config,
+                            k=k, floor=float(rr["floor"]))
+    if ranked is None:
+        return pool[:k]
+    out = []
+    for m, prob in ranked:
+        m.metadata = {**(m.metadata or {}), "_rerank": round(prob, 3)}
+        out.append(m)
+    return out
 
 
 def project_scope_settings(hook_cfg: dict) -> dict:

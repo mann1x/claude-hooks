@@ -235,3 +235,107 @@ class TestDaemon:
         assert out["reranker"]["restarted"] is True
         same = srv.refollow_reranker({"ok": False, "changed": False}, {})
         assert "reranker" not in same
+
+
+# ----- callers (ch-37 integration) -------------------------------------
+
+
+from types import SimpleNamespace  # noqa: E402
+
+from claude_hooks import recall  # noqa: E402
+from claude_hooks.providers.base import Memory  # noqa: E402
+
+
+def _mem(text, sim):
+    return Memory(text=text, metadata={"_distance": 1.0 - sim})
+
+
+def _fake_logits(scores: dict):
+    """rerank_raw stand-in: a logit per document by keyword."""
+    def fake(url, q, docs, timeout, model):
+        return [next((v for kw, v in scores.items() if kw in d), -5.0)
+                for d in docs]
+    return fake
+
+
+class TestRecallRerank:
+    def test_off_by_default(self):
+        assert recall.rerank_settings({}, ON)["enabled"] is False
+
+    def test_needs_the_reranker_on(self):
+        assert recall.rerank_settings({"rerank": True}, {})["enabled"] is False
+        assert recall.rerank_settings({"rerank": True}, ON)["enabled"] is True
+
+    def test_pool_is_reordered_and_cut_to_k(self, monkeypatch):
+        monkeypatch.setattr(reranker, "rerank_raw", _fake_logits(
+            {"embedder reset": 1.0, "vulkan": 0.0}))
+        pool = [_mem("pasta recipe", 0.70), _mem("vulkan device list", 0.66),
+                _mem("embedder reset restarts it", 0.60)]
+        out = recall.rerank_pool("restart the embedder", pool, 2,
+                                 {"floor": 0.05}, ON)
+        assert [m.text for m in out] == ["embedder reset restarts it",
+                                         "vulkan device list"]
+        assert out[0].metadata["_rerank"] > out[1].metadata["_rerank"]
+
+    def test_silent_reranker_keeps_the_pool_order(self, monkeypatch):
+        def boom(*a, **k):
+            raise OSError("down")
+        monkeypatch.setattr(reranker, "rerank_raw", boom)
+        pool = [_mem("a", 0.7), _mem("b", 0.6), _mem("c", 0.58)]
+        assert [m.text for m in recall.rerank_pool("q", pool, 2, {"floor": 0}, ON)] \
+            == ["a", "b"]
+
+    def test_recall_end_to_end_reranks_the_pool(self, monkeypatch):
+        monkeypatch.setattr(reranker, "rerank_raw", _fake_logits(
+            {"embedder reset": 1.0}))
+        mems = [_mem(f"note {i}", 0.80 - i * 0.01) for i in range(10)] + \
+            [_mem("embedder reset restarts it", 0.60)]
+        asked = {}
+
+        class P:
+            name = "pgvector"
+            display_name = "pgvector"
+            vector_distance = "cosine"
+
+            def recall(self, q, k):
+                asked["k"] = k
+                return [Memory(text=m.text, metadata=dict(m.metadata)) for m in mems[:k]]
+        cfg = {**ON, "providers": {"pgvector": {"recall_k": 3}},
+               "hooks": {"user_prompt_submit": {"rerank": {"enabled": True,
+                                                           "pool": 12}}}}
+        out = recall.run_recall("how do I restart the embedder", providers=[P()], config=cfg,
+                                hook_name="user_prompt_submit", cwd="/x")
+        assert asked["k"] >= 12
+        body = out if isinstance(out, str) else str(out)
+        assert "embedder reset restarts it" in body
+
+
+class TestDecisionRerank:
+    def _svc(self, hits):
+        return SimpleNamespace(
+            index=SimpleNamespace(similar_decisions=lambda vec, model, project, k: hits[:k]),
+            embed_model="m", project="p")
+
+    S = {"decision_k": 2, "decision_min_score": 0.56, "decision_rerank": True,
+         "decision_rerank_pool": 12, "decision_rerank_min_score": 0.45,
+         "decision_rerank_floor": 0.1}
+
+    def test_reranked_from_a_wider_pool(self, monkeypatch):
+        from claude_hooks.tasks import hook as th
+        monkeypatch.setattr(reranker, "rerank_raw", _fake_logits(
+            {"imatrix": 1.0, "ladder": -1.0}))
+        hits = [(0.60, {"task_id": "bm-1", "ts": "", "text": "gpu fan curve"}),
+                (0.50, {"task_id": "bm-9", "ts": "", "text": "owner: imatrix = AC"}),
+                (0.47, {"task_id": "bm-3", "ts": "", "text": "ladder of 22 tiers"}),
+                (0.40, {"task_id": "bm-4", "ts": "", "text": "imatrix below floor"})]
+        out = th.decision_hits(self._svc(hits), [1.0], self.S,
+                               query="which imatrix", config=ON)
+        assert [o.split()[1].rstrip(":") for o in out] == ["bm-9", "bm-3"]
+
+    def test_without_reranker_the_cosine_floor_applies(self):
+        from claude_hooks.tasks import hook as th
+        hits = [(0.60, {"task_id": "bm-1", "ts": "", "text": "a"}),
+                (0.50, {"task_id": "bm-9", "ts": "", "text": "b"})]
+        out = th.decision_hits(self._svc(hits), [1.0], self.S,
+                               query="q", config={})
+        assert [o.split()[1].rstrip(":") for o in out] == ["bm-1"]
