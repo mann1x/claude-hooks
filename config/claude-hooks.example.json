@@ -214,6 +214,29 @@
     "idle_timeout_seconds": 3600,
     "nice": -5
   },
+  "reranker": {
+    "_comment": [
+      "ch-37: jina-reranker-v2-base-multilingual (Q8_0, CC-BY-NC-4.0) served by the",
+      "daemon from the embedder's composite (a +rerank build; install.py offers",
+      "embedder only / reranker only / both). With the daemon's embedder on, it runs",
+      "on the embedder's backend and follows its switch/reset; alone it takes",
+      "llamafile_path / mode / device / pci / vulkan_icd here. keep_alive: started",
+      "with the daemon, restarted when it exits, never idle-reaped (LAN clients",
+      "call it directly). host 0.0.0.0 exposes /v1/rerank on the LAN with NO",
+      "authentication. url: use another host's reranker instead (e.g.",
+      "http://solidpc:38093). Scores are logits; claude_hooks/reranker.py turns",
+      "them into probabilities. See docs/llamafile-integration.md \"Reranker\"."
+    ],
+    "enabled": false,
+    "port": 38093,
+    "host": "127.0.0.1",
+    "ctx_size": 4096,
+    "n_parallel": 1,
+    "keep_alive": true,
+    "verify_backend": true,
+    "timeout": 3.0,
+    "url": ""
+  },
   "hooks": {
     "run_in_subprocesses": false,
     "user_prompt_submit": {

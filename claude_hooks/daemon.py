@@ -346,19 +346,39 @@ class _RequestHandler(socketserver.StreamRequestHandler):
                 if event == "_embedding_backends":
                     return mgr.backends(refresh=bool(p.get("refresh")))
                 if event == "_embedding_switch":
-                    return mgr.switch(
+                    return self.server.refollow_reranker(mgr.switch(  # type: ignore[attr-defined]
                         str(p.get("mode") or ""), device=str(p.get("device") or ""),
                         pci=str(p.get("pci") or ""), reason=str(p.get("reason") or ""),
                         persist=bool(p.get("persist", True)),
                         idle_timeout=float(p.get("idle_timeout", 120.0)),
-                        force=bool(p.get("force", False)))
+                        force=bool(p.get("force", False))), p)
                 if event == "_embedding_reset":
-                    return mgr.reset(idle_timeout=float(p.get("idle_timeout", 120.0)),
-                                     force=bool(p.get("force", False)))
+                    return self.server.refollow_reranker(mgr.reset(  # type: ignore[attr-defined]
+                        idle_timeout=float(p.get("idle_timeout", 120.0)),
+                        force=bool(p.get("force", False))), p)
             except RuntimeError as e:
                 # Spawn / port-busy / health-fail surface here. Return
                 # the structured error rather than crashing the daemon
                 # thread — the CompositeEmbedder uses this to fail over.
+                return {"available": False, "reason": str(e)}
+
+        # Reranker lifecycle ops (ch-37): the reranker runs from the
+        # embedder's composite on the embedder's backend.
+        if event in ("_reranker_ensure", "_reranker_status",
+                     "_reranker_shutdown"):
+            rmgr = getattr(self.server, "reranker_manager", None)
+            if rmgr is None:
+                return {"available": False,
+                        "reason": "reranker manager not configured"}
+            try:
+                if event == "_reranker_ensure":
+                    return rmgr.ensure_running()
+                if event == "_reranker_status":
+                    return {**rmgr.status(), "model": rmgr.cfg.alias,
+                            "keep_alive": rmgr.cfg.keep_alive}
+                rmgr.shutdown()
+                return {"shutdown": True}
+            except RuntimeError as e:
                 return {"available": False, "reason": str(e)}
 
         # Chat-model lifecycle ops (v1.5). Mirror the embedding ops
@@ -455,6 +475,7 @@ class DaemonServer(socketserver.ThreadingTCPServer):
         embedding_manager=None,
         chat_model_manager=None,
         lsp_engine_manager=None,
+        reranker_manager=None,
     ):
         if host not in ("127.0.0.1", "localhost", "::1"):
             raise ValueError(
@@ -472,8 +493,24 @@ class DaemonServer(socketserver.ThreadingTCPServer):
         # ``available: false`` to the client.
         self.chat_model_manager = chat_model_manager
         self.lsp_engine_manager = lsp_engine_manager
+        # ch-37: the reranker beside the embedder (``None`` = off).
+        self.reranker_manager = reranker_manager
         self._stop_event = threading.Event()
         super().__init__((host, port), _RequestHandler)
+
+    def refollow_reranker(self, result: dict, payload: dict) -> dict:
+        """After an embedder switch or reset, move the reranker to the
+        same backend; its answer rides on the embedder's as ``reranker``."""
+        rmgr = self.reranker_manager
+        if rmgr is None or not (isinstance(result, dict) and result.get("changed")):
+            return result
+        try:
+            result["reranker"] = rmgr.refollow(
+                idle_timeout=float(payload.get("idle_timeout", 120.0)),
+                force=bool(payload.get("force", False)))
+        except Exception as e:  # pragma: no cover - defensive
+            result["reranker"] = {"ok": False, "error": str(e)}
+        return result
 
     def request_shutdown(self) -> None:
         """Trigger a clean shutdown from inside a request handler.
@@ -491,6 +528,11 @@ class DaemonServer(socketserver.ThreadingTCPServer):
                 self.embedding_manager.shutdown()
             except Exception as e:  # pragma: no cover - defensive
                 log.warning("embedding manager shutdown failed: %s", e)
+        if self.reranker_manager is not None:
+            try:
+                self.reranker_manager.shutdown()
+            except Exception as e:  # pragma: no cover - defensive
+                log.warning("reranker manager shutdown failed: %s", e)
         if self.lsp_engine_manager is not None:
             try:
                 # Stops supervising; deliberately does NOT stop the LSP
@@ -534,6 +576,21 @@ def _build_embedding_manager(cfg: dict):
         return EmbeddingManager(config_from_dict(cfg))
     except Exception as e:
         log.warning("EmbeddingManager construction failed: %s", e)
+        return None
+
+
+def _build_reranker_manager(cfg: dict, embedding_mgr):
+    """The reranker manager when ``reranker.enabled``, else ``None``. It
+    follows the embedder's backend when the embedder is managed here, and
+    uses its own (``reranker.mode`` / ``device`` / ``llamafile_path``)
+    when it runs alone. Fail-open like :func:`_build_embedding_manager`."""
+    try:
+        from claude_hooks import reranker_manager as rm
+        if not rm.enabled(cfg):
+            return None
+        return rm.RerankerManager(rm.config_from_dict(cfg), follow=embedding_mgr)
+    except Exception as e:
+        log.warning("RerankerManager construction failed: %s", e)
         return None
 
 
@@ -618,6 +675,7 @@ def serve(
     # serve hooks without the llamafile lifecycle attached, matching the
     # daemon's "fail open" stance on optional subsystems.
     embedding_mgr = None
+    reranker_mgr = None
     chat_mgr = None
     lsp_mgr = None
     try:
@@ -625,6 +683,7 @@ def serve(
 
         cfg = load_config()
         embedding_mgr = _build_embedding_manager(cfg or {})
+        reranker_mgr = _build_reranker_manager(cfg or {}, embedding_mgr)
         chat_mgr = _build_chat_model_manager(cfg or {})
         lsp_mgr = _build_lsp_engine_manager(cfg or {})
     except Exception as e:
@@ -637,6 +696,7 @@ def serve(
             embedding_manager=embedding_mgr,
             chat_model_manager=chat_mgr,
             lsp_engine_manager=lsp_mgr,
+            reranker_manager=reranker_mgr,
         )
 
     try:
@@ -671,6 +731,13 @@ def serve(
             embedding_mgr.cfg.port,
             embedding_mgr.cfg.mode,
         )
+    if reranker_mgr is not None:
+        reranker_mgr.start_reaper()
+        if reranker_mgr.cfg.keep_alive:
+            reranker_mgr.start_background()
+        log.info("reranker manager attached (port=%d, model=%s, keep_alive=%s)",
+                 reranker_mgr.cfg.port, reranker_mgr.cfg.alias,
+                 reranker_mgr.cfg.keep_alive)
     if chat_mgr is not None:
         chat_mgr.start_reaper()
         log.info(

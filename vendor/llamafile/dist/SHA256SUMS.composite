@@ -2,3 +2,10 @@
 4c274eeaf27be01df005a2f317fda67d4d10a9529f77afd35d271d7ff53011bd  qwen3-embedding-0.6b-16k-opencoti-c14-r19.llamafile
 cea082f5a1366ce9164dc2f4ec8569d16f58f9aabd0eebb4f9392edc9b6381eb  qwen3-embedding-0.6b-16k-opencoti-c14-r19-cuda-linux-x86_64.llamafile
 0ce6ea62d6d3e9ac7a8485573a4a11ee9294dda5b51f1c76bb6e63ae5d85b451  qwen3-embedding-0.6b-16k-opencoti-c14-r19-cuda-win-x86_64.llamafile
+86d14993821ab2e2a4d47c14d043c757f29e2bf7423b216f47b9fe63dd835800  qwen3-embedding-0.6b-16k-jina-reranker-v2-opencoti-c14-r19.llamafile
+117460719e1e4b678cf769f1a835ad157d69f61a7a00a15e3fafca8be476096f  qwen3-embedding-0.6b-16k-jina-reranker-v2-opencoti-c14-r19-cuda-linux-x86_64.llamafile
+6064602d456aca15b9c98d1e16b0a65faeb27ae607e52042bfdd8d8887f618fd  qwen3-embedding-0.6b-16k-jina-reranker-v2-opencoti-c14-r19-cuda-linux-x86_64.llamafile.tar.gz.part0
+0e2dc5a691cb6da7c929f5c3e88b4642108fd2a4d68e3a76990d54060476bb18  qwen3-embedding-0.6b-16k-jina-reranker-v2-opencoti-c14-r19-cuda-linux-x86_64.llamafile.tar.gz.part1
+6e90c7e1ab4cfc4f31838cdb9af4cf3139391f427da660a8ce8889dbee62a188  qwen3-embedding-0.6b-16k-jina-reranker-v2-opencoti-c14-r19-cuda-win-x86_64.llamafile
+3ead2b15d8f7296e78b7815eb95ed986cf5e9ba0d9edd758879979cdbf20ee10  qwen3-embedding-0.6b-16k-jina-reranker-v2-opencoti-c14-r19-cuda-win-x86_64.llamafile.tar.gz.part0
+e1bf28255e3c14d07de518a78a9550858dcaa89e55951f1b7b1a561237cc5ce1  qwen3-embedding-0.6b-16k-jina-reranker-v2-opencoti-c14-r19-cuda-win-x86_64.llamafile.tar.gz.part1

@@ -182,6 +182,59 @@ $(OC_CUDA_WIN): $(OC_BARE) $(OC_VK_DLL) $(OC_CUDA_DLL) $(OC_CU12_DLL) $(ZIPALIGN
 	$(call OC_COMPOSE,$@) "$(OC_VK_DLL):ggml-vulkan.dll" \
 		"$(OC_CUDA_DLL):ggml-cuda.dll" "$(OC_CU12_DLL):ggml-cuda-cu12.dll"
 
+# ----- embedder + reranker composites (ch-37) -------------------------
+#
+# The same engine with a second model at the zip root: the reranker
+# jina-reranker-v2-base-multilingual (Q8_0, CC-BY-NC-4.0; owner's choice
+# 2026-12-05, mail #2588). The .args still start the embedder; the daemon
+# starts the reranker from the same file as a second process
+# (-m <OC_RERANK_NAME> --reranking --pooling rank; claude_hooks/
+# reranker_manager.py). The GGUF is pinned in $(OC_DIR)/SHA256SUMS.
+#
+#   $ make -C vendor/llamafile/dist fetch-opencoti fetch-reranker opencoti-rerank
+#   $ make -C vendor/llamafile/dist opencoti-rerank-cuda   # split archives
+#
+# The CUDA ones (engine + CUDA 13/12 + Vulkan + both models, ~2.2 GB)
+# pass GitHub's 2 GiB asset limit, so each ships as a .tar.gz cut in two
+# (.part0 / .part1); install.py joins, checks and extracts them.
+
+OC_RERANK_REPO  ?= gpustack/jina-reranker-v2-base-multilingual-GGUF
+OC_RERANK_NAME  := jina-reranker-v2-base-multilingual-Q8_0.gguf
+OC_RERANK       := $(OC_DIR)/components/reranker/$(OC_RERANK_NAME)
+OC_ER_BASE      := qwen3-embedding-0.6b-16k-jina-reranker-v2-opencoti-$(OC_TAG)
+OC_ER_OUT       := $(DIST_DIR)$(OC_ER_BASE).llamafile
+OC_ER_CUDA_LINUX := $(DIST_DIR)$(OC_ER_BASE)-cuda-linux-x86_64.llamafile
+OC_ER_CUDA_WIN  := $(DIST_DIR)$(OC_ER_BASE)-cuda-win-x86_64.llamafile
+
+.PHONY: fetch-reranker opencoti-rerank opencoti-rerank-cuda
+
+fetch-reranker:
+	@echo "==> fetching $(OC_RERANK_NAME) from $(OC_RERANK_REPO)"
+	@mkdir -p "$(dir $(OC_RERANK))"
+	@cd "$(dir $(OC_RERANK))" && hf download "$(OC_RERANK_REPO)" \
+		"$(OC_RERANK_NAME)" --local-dir . >/dev/null
+	@cd "$(OC_DIR)" && grep -F "components/reranker/$(OC_RERANK_NAME)" SHA256SUMS | sha256sum -c
+
+opencoti-rerank: $(OC_ER_OUT)
+
+$(OC_ER_OUT): $(OC_BARE) $(OC_VK_SO) $(OC_VK_DLL) $(OC_RERANK) $(ZIPALIGN) $(GGUF)
+	$(call OC_COMPOSE,$@) "$(OC_RERANK):$(OC_RERANK_NAME)" \
+		"$(OC_VK_SO):ggml-vulkan.so" "$(OC_VK_DLL):ggml-vulkan.dll"
+
+opencoti-rerank-cuda: $(OC_ER_CUDA_LINUX).tar.gz.part1 $(OC_ER_CUDA_WIN).tar.gz.part1
+
+$(OC_ER_CUDA_LINUX): $(OC_BARE) $(OC_VK_SO) $(OC_CUDA_SO) $(OC_CU12_SO) $(OC_RERANK) $(ZIPALIGN) $(GGUF)
+	$(call OC_COMPOSE,$@) "$(OC_RERANK):$(OC_RERANK_NAME)" "$(OC_VK_SO):ggml-vulkan.so" \
+		"$(OC_CUDA_SO):ggml-cuda.so" "$(OC_CU12_SO):ggml-cuda-cu12.so"
+
+$(OC_ER_CUDA_WIN): $(OC_BARE) $(OC_VK_DLL) $(OC_CUDA_DLL) $(OC_CU12_DLL) $(OC_RERANK) $(ZIPALIGN) $(GGUF)
+	$(call OC_COMPOSE,$@) "$(OC_RERANK):$(OC_RERANK_NAME)" "$(OC_VK_DLL):ggml-vulkan.dll" \
+		"$(OC_CUDA_DLL):ggml-cuda.dll" "$(OC_CU12_DLL):ggml-cuda-cu12.dll"
+
+# <file>.tar.gz cut into two parts, each under GitHub's 2 GiB limit.
+%.llamafile.tar.gz.part1: %.llamafile
+	@bash "$(DIST_DIR)oc_split.sh" "$<"
+
 # ----- verification ---------------------------------------------------
 
 check: $(OUT)

@@ -317,11 +317,13 @@ class TestInstaller:
     def test_composite_menu_offers_this_platforms_cuda_build_only(self):
         import install
         with patch.object(install, "_host_platform", return_value="linux-x86_64"):
-            assert install._composite_choices() == ["vulkan", "cuda-linux", "legacy"]
+            assert install._composite_choices() == [
+                "vulkan", "cuda-linux", "vulkan+rerank", "cuda-linux+rerank", "legacy"]
         with patch.object(install, "_host_platform", return_value="win-x86_64"):
-            assert install._composite_choices() == ["vulkan", "cuda-win", "legacy"]
+            assert install._composite_choices() == [
+                "vulkan", "cuda-win", "vulkan+rerank", "cuda-win+rerank", "legacy"]
         with patch.object(install, "_host_platform", return_value="linux-aarch64"):
-            assert install._composite_choices() == ["vulkan", "legacy"]
+            assert install._composite_choices() == ["vulkan", "vulkan+rerank", "legacy"]
 
     def test_rerun_keeps_the_composite(self):
         import install
@@ -360,7 +362,8 @@ class TestComposite:
     def test_inputs_are_pinned(self):
         sums = (REPO / "vendor/llamafile/opencoti-c14-r19/SHA256SUMS").read_text().split()
         assert "f7eea3ca475ddf32475a3041091ebd85dd0fe4f4b6c4be46a8c3b4ad7a145eb3" in sums
-        assert len(sums) == 14          # engine, 2 vulkan, 2 cuda, 2 cuda12
+        # engine, 2 vulkan, 2 cuda, 2 cuda12, the reranker GGUF (ch-37)
+        assert len(sums) == 16
 
 
 # ------------------------------------------------------------------ PCI

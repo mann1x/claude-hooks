@@ -256,6 +256,47 @@ def embedding_status(
     return resp.get("result") or {}
 
 
+def reranker_ensure(
+    *,
+    host: str = DEFAULT_HOST,
+    port: Optional[int] = None,
+    secret_path: Path = DEFAULT_SECRET_PATH,
+    timeout: float = 60.0,
+) -> Optional[dict]:
+    """Ask the daemon to start (or adopt) the reranker (ch-37). Same
+    answers as :func:`embedding_ensure`."""
+    resp = call(
+        "_reranker_ensure", {},
+        host=host, port=port, secret_path=secret_path, timeout=timeout,
+    )
+    if resp is None:
+        return None
+    if not resp.get("ok"):
+        return {"available": False,
+                "reason": resp.get("error", "unknown")}
+    return resp.get("result") or {}
+
+
+def reranker_status(
+    *,
+    host: str = DEFAULT_HOST,
+    port: Optional[int] = None,
+    secret_path: Path = DEFAULT_SECRET_PATH,
+    timeout: float = 5.0,
+) -> Optional[dict]:
+    """The reranker manager's state; ``None`` when the daemon is down."""
+    resp = call(
+        "_reranker_status", {},
+        host=host, port=port, secret_path=secret_path, timeout=timeout,
+    )
+    if resp is None:
+        return None
+    if not resp.get("ok"):
+        return {"available": False,
+                "reason": resp.get("error", "unknown")}
+    return resp.get("result") or {}
+
+
 def embedding_shutdown(
     *,
     host: str = DEFAULT_HOST,

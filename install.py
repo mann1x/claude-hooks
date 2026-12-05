@@ -3697,6 +3697,27 @@ _EMBEDDER_COMPOSITES = {
         "platform": "win-x86_64",
         "label": "CPU + Vulkan + CUDA — Windows x86_64, NVIDIA (1.9 GB)",
     },
+    # ch-37: the same engine with the reranker (jina-reranker-v2-base-
+    # multilingual Q8_0, CC-BY-NC-4.0) beside the embedder. The CUDA
+    # ones pass GitHub's 2 GiB limit, so they ship as a .tar.gz in two
+    # parts that _fetch_composite joins and extracts.
+    "vulkan+rerank": {
+        "asset": "qwen3-embedding-0.6b-16k-jina-reranker-v2-opencoti-c14-r19.llamafile",
+        "tag": _EMBEDDER_RELEASE_TAG, "backends": ("cpu", "vulkan"), "reranker": True,
+        "label": "CPU + Vulkan, embedder + reranker — any OS (1.2 GB)",
+    },
+    "cuda-linux+rerank": {
+        "asset": "qwen3-embedding-0.6b-16k-jina-reranker-v2-opencoti-c14-r19-cuda-linux-x86_64.llamafile",
+        "tag": _EMBEDDER_RELEASE_TAG, "backends": ("cpu", "vulkan", "cuda"),
+        "platform": "linux-x86_64", "reranker": True, "parts": 2,
+        "label": "CPU + Vulkan + CUDA, embedder + reranker — Linux x86_64 (2.0 GB in 2 parts)",
+    },
+    "cuda-win+rerank": {
+        "asset": "qwen3-embedding-0.6b-16k-jina-reranker-v2-opencoti-c14-r19-cuda-win-x86_64.llamafile",
+        "tag": _EMBEDDER_RELEASE_TAG, "backends": ("cpu", "vulkan", "cuda"),
+        "platform": "win-x86_64", "reranker": True, "parts": 2,
+        "label": "CPU + Vulkan + CUDA, embedder + reranker — Windows x86_64 (2.0 GB in 2 parts)",
+    },
     "legacy": {
         "asset": _DEFAULT_LLAMAFILE_ASSET, "tag": _DEFAULT_LLAMAFILE_RELEASE_TAG,
         "backends": ("cpu", "auto"),
@@ -3740,7 +3761,7 @@ def _ask_composite(existing: dict, *, non_interactive: bool) -> str:
         return default
     print("    Which embedder build?")
     for i, key in enumerate(choices, 1):
-        print(f"      {i}. {key:10s} {_EMBEDDER_COMPOSITES[key]['label']}")
+        print(f"      {i}. {key:18s} {_EMBEDDER_COMPOSITES[key]['label']}")
     while True:
         ans = input(f"    Composite [{default}]: ").strip().lower() or default
         if ans.isdigit() and 1 <= int(ans) <= len(choices):
@@ -3794,6 +3815,76 @@ def _verify_sha256(path: Path, expected_hex: str) -> bool:
     except OSError:
         return False
     return h.hexdigest().lower() == expected_hex.lower()
+
+
+def _fetch_composite(spec: dict, target: Path, *, dry_run: bool = False) -> bool:
+    """Download ``spec``'s composite to ``target`` and check it against
+    SHA256SUMS.composite. A split one (``parts``: ch-37) is fetched as
+    ``<asset>.tar.gz.part0`` .. ``partN-1``, each checked, joined,
+    extracted (only the member named ``asset``), checked again, and the
+    pieces removed. False on any failure, with nothing half-written."""
+    asset = spec["asset"]
+    sha = _read_committed_composite_sha(asset)
+    if not sha:
+        print(f"    No committed SHA for {asset} in {_LLAMAFILE_SHA_FILE}; "
+              "build it with `make -C vendor/llamafile/dist`.")
+        return False
+    n = int(spec.get("parts") or 0)
+    if not n:
+        return _download_composite_llamafile(
+            target, tag=spec["tag"], asset=asset, sha256=sha, dry_run=dry_run)
+    if dry_run:
+        print(f"  [dry-run] Would fetch {asset} in {n} parts from {spec['tag']}, "
+              f"join and extract to {target}")
+        return True
+    import tarfile as _tar  # noqa: PLC0415
+    parts = [target.parent / f"{asset}.tar.gz.part{i}" for i in range(n)]
+    joined = target.parent / f"{asset}.tar.gz"
+    try:
+        for part in parts:
+            psha = _read_committed_composite_sha(part.name)
+            if not psha:
+                print(f"    No committed SHA for {part.name}.")
+                return False
+            print(f"    Fetching {part.name}...")
+            if not _download_composite_llamafile(
+                    part, tag=spec["tag"], asset=part.name, sha256=psha):
+                return False
+        with open(joined, "wb") as out:
+            for part in parts:
+                with open(part, "rb") as f:
+                    shutil.copyfileobj(f, out, 8 * 1024 * 1024)
+        tmp = target.with_suffix(target.suffix + ".extract")
+        print(f"    Extracting {asset}...")
+        with _tar.open(joined, "r:gz") as tf:
+            member = tf.getmember(asset)
+            if not member.isfile():
+                print(f"    {asset} in the archive is not a regular file.")
+                return False
+            src = tf.extractfile(member)
+            with open(tmp, "wb") as out:
+                shutil.copyfileobj(src, out, 8 * 1024 * 1024)
+        print("    Verifying SHA256...", end=" ", flush=True)
+        if not _verify_sha256(tmp, sha):
+            print("FAILED")
+            tmp.unlink(missing_ok=True)
+            return False
+        print("OK")
+        tmp.replace(target)
+        try:
+            os.chmod(target, 0o755)
+        except OSError:
+            pass
+        return True
+    except (OSError, KeyError, _tar.TarError) as e:
+        print(f"    Fetching {asset} failed: {e}")
+        return False
+    finally:
+        for f in (*parts, joined):
+            try:
+                f.unlink()
+            except OSError:
+                pass
 
 
 def _download_composite_llamafile(
@@ -4000,22 +4091,11 @@ def _setup_llamafile_engine(
         model_gguf = ""
         ctx_size = propose_ctx
         if not target_default.is_file():
-            sha = _read_committed_composite_sha(spec["asset"])
-            if not sha:
-                print(f"    No committed SHA at {_LLAMAFILE_SHA_FILE} — "
-                      "skipping pre-fetch. The daemon will surface a clean "
-                      "error on first embed; build the composite manually "
-                      "with `make -C vendor/llamafile/dist`.")
-            else:
-                print(f"    Fetching {spec['asset']} from {spec['tag']}...")
-                ok = _download_composite_llamafile(
-                    target_default, tag=spec["tag"], asset=spec["asset"],
-                    sha256=sha, dry_run=dry_run,
-                )
-                if not ok:
-                    print("    Composite fetch failed. Edit the config "
-                          "manually or re-run install.py once the GH "
-                          "Release is reachable.")
+            print(f"    Fetching {spec['asset']} from {spec['tag']}...")
+            if not _fetch_composite(spec, target_default, dry_run=dry_run):
+                print("    Composite fetch failed. Edit the config "
+                      "manually or re-run install.py once the GH "
+                      "Release is reachable.")
     else:
         gguf = ""
         while not gguf:
@@ -4136,6 +4216,132 @@ def _setup_llamafile_engine(
         "nice": int(existing.get("nice", -5)),
     }
     return block
+
+
+def _rerank_variant(key: str) -> str:
+    """The composite carrying the reranker for a composite key: itself
+    when it does, ``<key>+rerank`` for an embedder-only opencoti one,
+    the CPU + Vulkan one otherwise (legacy, unknown)."""
+    if _EMBEDDER_COMPOSITES.get(key, {}).get("reranker"):
+        return key
+    if f"{key}+rerank" in _EMBEDDER_COMPOSITES:
+        return f"{key}+rerank"
+    return "vulkan+rerank"
+
+
+def _ask_models(has_embedder: bool, rerank_on: bool, *,
+                non_interactive: bool) -> str:
+    """Which local models the daemon serves: ``embedder``, ``reranker``
+    or ``both`` (owner, 2026-12-05). The embedder is set up by the
+    memory provider's dialog; here it only says whether it stays."""
+    current = ("both" if has_embedder and rerank_on else
+               "reranker" if rerank_on else "embedder" if has_embedder else "none")
+    if non_interactive:
+        print(f"    --non-interactive: local models = {current}.")
+        return current
+    print("    Local models the daemon serves (one llamafile carries both):")
+    print("      1. embedder   qwen3-embedding-0.6b (memory recall and store)")
+    print("      2. reranker   jina-reranker-v2-base-multilingual Q8_0 (orders recall")
+    print("                    candidates; CC-BY-NC-4.0, non-commercial use)")
+    print("      3. both")
+    names = {"1": "embedder", "2": "reranker", "3": "both"}
+    default = current if current != "none" else ("both" if has_embedder else "reranker")
+    while True:
+        ans = input(f"    Models [{default}]: ").strip().lower() or default
+        ans = names.get(ans, ans)
+        if ans in ("embedder", "reranker", "both"):
+            return ans
+        print("    Answer 1, 2, 3 or a name.")
+
+
+def _setup_reranker(cfg: dict, *, non_interactive: bool, dry_run: bool) -> None:
+    """The reranker beside the embedder (ch-37). Asked on every run, the
+    current setting as the default: embedder only, reranker only, or
+    both. With the daemon's embedder on, the reranker runs from the same
+    composite (switched to its +rerank build when needed) on the
+    embedder's backend; alone, it gets its own composite and backend.
+    Writes ``cfg["reranker"]`` (and ``embedding.llamafile_path`` /
+    ``enabled`` when the choice changes them)."""
+    print("\n--- Reranker (ch-37) ---")
+    emb = cfg.get("embedding") or {}
+    existing = dict(cfg.get("reranker") or {})
+    has_embedder = bool(emb.get("enabled") and emb.get("llamafile_path"))
+    models = _ask_models(has_embedder, bool(existing.get("enabled")),
+                         non_interactive=non_interactive)
+    if models == "none" or (non_interactive and models == "embedder"
+                            and not existing):
+        return
+    if models == "embedder":
+        if existing:
+            existing["enabled"] = False
+            cfg["reranker"] = existing
+            print("    Reranker off.")
+        return
+    block = {
+        "enabled": True,
+        "port": int(existing.get("port") or 38093),
+        "ctx_size": int(existing.get("ctx_size") or 4096),
+        "n_parallel": int(existing.get("n_parallel") or 1),
+        "keep_alive": bool(existing.get("keep_alive", True)),
+        "verify_backend": bool(existing.get("verify_backend", True)),
+        "timeout": float(existing.get("timeout") or 3.0),
+    }
+    if models == "both" and not has_embedder:
+        print("    The embedder is not served by the daemon here (the memory")
+        print("    provider's dialog sets it up); serving the reranker alone.")
+        models = "reranker"
+    if models == "both":
+        key = _rerank_variant(_composite_of_path(emb["llamafile_path"]))
+        spec = _EMBEDDER_COMPOSITES[key]
+        target = _LLAMAFILE_DIST_DIR / spec["asset"]
+        if Path(emb["llamafile_path"]).name != spec["asset"]:
+            print(f"    The embedder moves to {spec['asset']} (same engine and")
+            print("    embedding model, plus the reranker).")
+        if not target.is_file() and not _fetch_composite(spec, target, dry_run=dry_run):
+            print("    Composite fetch failed; the reranker stays off.")
+            return
+        cfg.setdefault("embedding", {})["llamafile_path"] = str(target)
+        block["host"] = emb.get("host") or "127.0.0.1"
+        for k in ("llamafile_path", "mode", "device", "pci", "vulkan_icd"):
+            block.pop(k, None)  # follows the embedder
+    else:  # reranker alone
+        choices = [k for k in _composite_choices()
+                   if _EMBEDDER_COMPOSITES[k].get("reranker")]
+        current = _composite_of_path(existing.get("llamafile_path") or "")
+        key = current if current in choices else "vulkan+rerank"
+        if not non_interactive:
+            for i, k in enumerate(choices, 1):
+                print(f"      {i}. {k:18s} {_EMBEDDER_COMPOSITES[k]['label']}")
+            while True:
+                ans = input(f"    Composite [{key}]: ").strip().lower() or key
+                if ans.isdigit() and 1 <= int(ans) <= len(choices):
+                    key = choices[int(ans) - 1]
+                    break
+                if ans in choices:
+                    key = ans
+                    break
+                print("    Answer a number or a name from the list.")
+        spec = _EMBEDDER_COMPOSITES[key]
+        target = _LLAMAFILE_DIST_DIR / spec["asset"]
+        if not target.is_file() and not _fetch_composite(spec, target, dry_run=dry_run):
+            print("    Composite fetch failed; the reranker stays off.")
+            return
+        backend = _ask_embedding_backend(existing, str(target),
+                                         non_interactive=non_interactive,
+                                         backends=spec["backends"])
+        block.update(llamafile_path=str(target), **backend)
+        host = existing.get("host") or "127.0.0.1"
+        if not non_interactive:
+            lan = "Y" if host != "127.0.0.1" else "N"
+            print("    Expose the reranker on the LAN (/v1/rerank has NO authentication)?")
+            ans = input(f"    Bind LAN-wide (0.0.0.0)? [{lan}/{'n' if lan == 'Y' else 'y'}]: "
+                        ).strip().lower() or lan.lower()
+            host = "0.0.0.0" if ans in ("y", "yes") else "127.0.0.1"
+        block["host"] = host
+    cfg["reranker"] = block
+    print(f"    Reranker on: port {block['port']}, host {block['host']}, "
+          + ("on the embedder's backend." if models == "both"
+             else f"backend {block.get('mode')}."))
 
 
 def _setup_embedding_engine(
@@ -8592,6 +8798,11 @@ def main() -> int:
         non_interactive=args.non_interactive,
         dry_run=args.dry_run,
     )
+
+    # Reranker (ch-37): embedder only, reranker only, or both, served
+    # by the daemon from one llamafile.
+    _setup_reranker(cfg, non_interactive=args.non_interactive,
+                    dry_run=args.dry_run)
 
     # API proxy orchestrator: ask whether to use the proxy at all,
     # then choose local install vs existing remote URL. Mutates

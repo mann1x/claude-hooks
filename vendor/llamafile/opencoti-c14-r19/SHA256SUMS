@@ -5,3 +5,4 @@ b38b5565ba41035fe82d30773756a8c35d5e4597b92aab3e24abb0474c491d8b  components/cud
 f7eea3ca475ddf32475a3041091ebd85dd0fe4f4b6c4be46a8c3b4ad7a145eb3  components/engine/2611262234001/opencoti-llamafile-0.10.5-c14-bare.llamafile
 770950abe140778faec0f81823400afc4fa36aa41a7decd0c4bcac24a8beb99e  components/vulkan/2611270025004/ggml-vulkan-win-x86_64.dll
 82aecf5d710d38710ce8e983d3054724445c6fa519e1de86782559537f0f68c5  components/vulkan/2611270025004/ggml-vulkan-x86_64.so
+4dba405265ce8f00a4c6fa29d483585c11f5020ff37d61a1161c4e9be6348c18  components/reranker/jina-reranker-v2-base-multilingual-Q8_0.gguf

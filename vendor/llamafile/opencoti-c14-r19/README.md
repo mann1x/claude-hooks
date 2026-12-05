@@ -25,3 +25,11 @@ backend on each spawn: `docs/llamafile-integration.md`, "Backend".
 
 Known for this release: on a Renoir iGPU (RADV) the r19 Vulkan library
 decodes 1–4 % slower than r18's (opencoti bug-4393).
+
+## Reranker (ch-37)
+
+`components/reranker/jina-reranker-v2-base-multilingual-Q8_0.gguf`, from
+[gpustack/jina-reranker-v2-base-multilingual-GGUF](https://huggingface.co/gpustack/jina-reranker-v2-base-multilingual-GGUF)
+(licence CC-BY-NC-4.0), is pinned in `SHA256SUMS` beside the release's
+own lines (`make -C vendor/llamafile/dist fetch-reranker`). It goes into
+the `+rerank` composites; see `docs/llamafile-integration.md` "Reranker".

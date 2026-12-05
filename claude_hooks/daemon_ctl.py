@@ -420,6 +420,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rs.add_argument("--force", action="store_true")
     for sp in (p_es, p_eb, p_sw, p_rs):
         sp.add_argument("--json", action="store_true", help="print the raw answer")
+    p_rr = sub.add_parser(
+        "reranker", help="the daemon-managed reranker (ch-37): status, start")
+    rr_sub = p_rr.add_subparsers(dest="rr_cmd", required=True)
+    for name, hlp in (("status", "running, port, backend (the embedder's)"),
+                      ("start", "start it now (it is kept alive by default)")):
+        rr_sub.add_parser(name, help=hlp).add_argument(
+            "--json", action="store_true", help="print the raw answer")
     return ap
 
 
@@ -494,6 +501,31 @@ def cmd_embedder(args, **common) -> int:
     return 0
 
 
+def cmd_reranker(args, **common) -> int:
+    """The reranker runs on the embedder's backend: switch or reset the
+    embedder (``embedder switch`` / ``reset``) and it follows."""
+    from claude_hooks import daemon_client as dc
+
+    res = (dc.reranker_status(**common) if args.rr_cmd == "status"
+           else dc.reranker_ensure(**common))
+    if res is None:
+        print("daemon NOT RESPONDING — start it with `claude-hooks-daemon-ctl start`")
+        return 2
+    if res.get("available") is False:
+        print(f"unavailable: {res.get('reason')}")
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.rr_cmd == "start":
+        print(f"ready on port {res.get('port')} ({res.get('mode')})"
+              + (", started" if res.get("spawned") else ", already running"))
+        return 0
+    print(f"model    : {res.get('model')} (keep_alive {res.get('keep_alive')})")
+    _print_status(res)
+    return 0
+
+
 def cmd_lsp(args, **common) -> int:
     """Supervisor verbs for the lsp_engine daemons.
 
@@ -548,6 +580,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return cmd_lsp(args, **common)
     if args.cmd == "embedder":
         return cmd_embedder(args, **common)
+    if args.cmd == "reranker":
+        return cmd_reranker(args, **common)
     return 2  # unreachable — argparse rejects unknown subcommand
 
 

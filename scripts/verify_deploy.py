@@ -395,6 +395,38 @@ def check_embedder(r: Results) -> None:
         r.add(PASS, "embedder", "no client-side embedder on this host")
 
 
+def check_reranker(r: Results) -> None:
+    """Does the reranker answer (ch-37)? A real ``/v1/rerank`` through
+    the client callers use, which starts it through the daemon when it
+    is served here. Off is a pass; on and silent fails, because every
+    caller then keeps its unranked order with no error."""
+    print("reranker")
+    try:
+        from claude_hooks import reranker
+        from claude_hooks.config import load_config as load_hooks_config
+        cfg = load_hooks_config()
+    except Exception as e:
+        r.add(WARN, "reranker", f"import failed: {type(e).__name__}: {e}")
+        return
+    rs = reranker.settings(cfg)
+    if not rs["enabled"]:
+        r.add(PASS, "reranker", "off")
+        return
+    probs = reranker.rerank(
+        "restart the embedder",
+        ["claude-hooks-daemon-ctl embedder reset restarts the embedder",
+         "a recipe for pasta"], cfg, timeout=60.0)
+    where = reranker.url_of(rs)
+    if probs is None:
+        r.add(FAIL, "reranker", f"no answer from {where}/v1/rerank — callers "
+              "fall back to their unranked order")
+    elif probs[0] <= probs[1]:
+        r.add(FAIL, "reranker", f"{where} ranks the wrong passage first "
+              f"({probs[0]:.2f} vs {probs[1]:.2f})")
+    else:
+        r.add(PASS, "reranker", f"{where} ({probs[0]:.2f} vs {probs[1]:.2f})")
+
+
 def check_episodic(r: Results) -> None:
     """Does episodic-memory actually run?
 
@@ -1025,6 +1057,7 @@ def main() -> int:
         check_engine_hardening(r)
         check_providers(r)
         check_embedder(r)
+        check_reranker(r)
         check_lsp_daemons(r)
         check_episodic(r)
         check_skills(r)

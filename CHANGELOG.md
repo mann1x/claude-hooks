@@ -29,6 +29,14 @@ release with the auto-generated source archive
   (`hooks.user_prompt_submit.project_scope`).
 - **One SessionStart line when MEMORY.md is longer than Claude Code
   loads**, naming how many index lines are unseen.
+- **A reranker beside the embedder** (ch-37, ollama #2588):
+  jina-reranker-v2-base-multilingual Q8_0 in the same opencoti llamafile
+  (`+rerank` composites; the CUDA ones ship as a `.tar.gz` in two parts),
+  run by the daemon as a second process on the embedder's backend, kept
+  alive for LAN clients, GPU starts checked against CPU scores.
+  `claude_hooks/reranker.py` is the client; `install.py` offers embedder,
+  reranker or both; `verify_deploy` runs a real rerank;
+  `claude-hooks-daemon-ctl reranker status|start`.
 
 ## [2.2.0] — 2026-11-30
 

@@ -230,6 +230,14 @@ class TestEveryArtifactClassIsDeployed(unittest.TestCase):
         self.assertIn("def check_embedder", src)
         self.assertIn("check_embedder(r)", src)
 
+    def test_the_verifier_runs_a_real_rerank(self):
+        """ch-37: the reranker is restarted with the daemon; a caller of a
+        silent one keeps its unranked order with no error, so only a
+        real /v1/rerank says it is back."""
+        src = _src(VERIFY)
+        self.assertIn("def check_reranker", src)
+        self.assertIn("check_reranker(r)", src)
+
     def test_the_vendored_episodic_memory_is_built_before_services(self):
         """episodic-memory/ is code no pip install touches: node_modules
         and a native module built for one Node ABI. As an out-of-tree

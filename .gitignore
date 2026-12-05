@@ -155,3 +155,4 @@ cclsp.json
 
 # council-sandbox release assets (scripts/build_council_sandbox.py --out)
 /dist/council-sandbox/
+vendor/llamafile/dist/*.tar.gz.part[0-9]

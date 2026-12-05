@@ -442,6 +442,69 @@ and Windows Vulkan libraries + the same GGUF; 932 MB against the
 mozilla composite's 1.5 GB). Its baked `.args` name no backend, and a
 test fails if they do.
 
+### Reranker (ch-37)
+
+The `+rerank` composites carry a second model at the zip root:
+jina-reranker-v2-base-multilingual, Q8_0, 305 MB, licence CC-BY-NC-4.0
+(non-commercial use; the owner's choice of 2026-12-05 after the bench in
+mail #2588: nDCG@3 0.816 against 0.683 for plain rank fusion, 373 MiB,
+106 ms per 30 passages on an RTX 5080).
+
+| asset (release `embedder-c14-r19`) | backends | shipped as |
+|---|---|---|
+| `qwen3-embedding-0.6b-16k-jina-reranker-v2-opencoti-c14-r19.llamafile` | cpu, vulkan | one file, 1.2 GB |
+| `…-jina-reranker-v2-opencoti-c14-r19-cuda-linux-x86_64.llamafile` | cpu, vulkan, cuda | `.tar.gz.part0` + `.part1` |
+| `…-jina-reranker-v2-opencoti-c14-r19-cuda-win-x86_64.llamafile` | cpu, vulkan, cuda | `.tar.gz.part0` + `.part1` |
+
+The CUDA builds come to ~2.2 GB, past GitHub's 2 GiB asset limit, so
+each ships as a gzip tarball cut in two (`oc_split.sh`); `install.py`
+(`_fetch_composite`) downloads both parts, checks each against
+`SHA256SUMS.composite`, joins them, extracts only the llamafile and
+checks it again. gzip, so Python's `tarfile` extracts it on every OS.
+
+```bash
+make -C vendor/llamafile/dist fetch-opencoti fetch-reranker opencoti-rerank opencoti-rerank-cuda
+```
+
+**One file, two processes.** The `.args` still start the embedder;
+`RerankerManager` (`claude_hooks/reranker_manager.py`) starts the
+reranker from the same file with `-m jina-reranker-v2-base-multilingual-Q8_0.gguf
+--reranking --pooling rank` on port 38093 (later arguments win over the
+`.args`). The engine's router mode (`--models-preset`) serves both on one
+port and was measured working, but it needs every embedding client to
+name its model, so the embedder was left exactly as it was.
+
+**Backend.** With the daemon's embedder on, the reranker runs on its
+backend (same llamafile, mode, device, PCI address, `vulkan_icd`) and an
+`embedder switch` / `reset` restarts it on the new one (the answer
+carries `reranker`). A GPU start is checked against
+`claude_hooks/reranker_probe_reference.json` (CPU scores, made by
+`scripts/make_reranker_reference.py`); a score more than 0.25 off falls
+back to CPU. On solidpc's RENOIR iGPU (RADV 25.2.8) both models run at
+once: score difference 0.018, embed 3 texts 84 ms, rerank 30 passages of
+~100 words 840 ms (CPU: 277 / 1796 ms). Alone (`embedding.enabled`
+false) it takes `llamafile_path` / `mode` / `device` / `pci` /
+`vulkan_icd` from the `reranker` block.
+
+**Kept alive.** LAN clients (pandorum's Cerebriline) call `/v1/rerank`
+directly, so with `keep_alive` (default) the daemon starts it at boot,
+restarts it when it exits and never idle-reaps it.
+
+**Clients.** `claude_hooks/reranker.py`: `rerank(query, docs, cfg)` gives
+one probability per document (the logistic of jina's logit; its maximum
+is about 0.78) or `None` when off or silent, and `order()` sorts, applies
+a floor and keeps the top k. Callers keep their own order on `None`; a
+failure is left alone for 60 s. `reranker.url` points a host at another
+host's reranker.
+
+```bash
+claude-hooks-daemon-ctl reranker status
+curl -s localhost:38093/v1/rerank -d '{"query":"q","documents":["a","b"]}'
+```
+
+`install.py` asks on every run which local models to serve (embedder,
+reranker, both), the current setting as the default.
+
 ### Failure modes
 
 | Symptom | Cause | What you'll see |

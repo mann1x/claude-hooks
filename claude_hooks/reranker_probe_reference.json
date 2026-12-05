@@ -1,0 +1,21 @@
+{
+ "model": "jina-reranker-v2-base-multilingual-Q8_0.gguf",
+ "backend": "cpu",
+ "query": "How do I move the embedder off the iGPU before a Vulkan benchmark?",
+ "documents": [
+  "Run `claude-hooks-daemon-ctl embedder switch cpu --reason <test>` before any iGPU test and `claude-hooks-daemon-ctl embedder reset` afterwards.",
+  "The embedder runs qwen3-embedding-0.6b on solidpc's Radeon iGPU through Vulkan, checked against a CPU reference after each start.",
+  "Resource claims replace mail for shared machines: claim with claude-hooks-res acquire, release when done.",
+  "Boil the pasta in salted water for nine minutes, then toss it with the sauce and a spoon of the cooking water.",
+  "Der Embedder läuft auf der integrierten GPU; vor einem Benchmark auf CPU umschalten und danach zurücksetzen.",
+  "pgvector stores memories with a cosine index; hnsw.ef_search is 100."
+ ],
+ "scores": [
+  0.94837,
+  -0.53482,
+  -3.46885,
+  -3.39025,
+  0.45467,
+  -3.42294
+ ]
+}
