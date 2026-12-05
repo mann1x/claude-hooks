@@ -114,22 +114,34 @@ def session_block(*, event: dict, config: dict, providers) -> str:
         return ""
 
 
-def _active_decisions(svc, board: dict, s: dict) -> str:
+def _active_decisions(svc, board: dict, s: dict, per_task: int = 2) -> str:
     """The active tasks' latest decisions, so a session that starts or
-    comes back from compaction does not ask them again (ch-36)."""
+    comes back from compaction does not ask them again (ch-36).
+
+    Read from the task files, not the index: the log is newest first, so
+    two decisions in the same minute keep their order (the index's
+    minute-resolution ``ts`` cannot), and a host without a store sees
+    them too."""
     limit = int(s.get("session_decisions") or 0)
-    if not (s.get("decisions") and limit > 0 and svc.index is not None):
+    if not (s.get("decisions") and limit > 0):
         return ""
-    ids = [r["id"] for r in board.get("active") or []]
-    try:
-        rows = svc.index.recent_decisions(svc.project, ids, limit=limit)
-    except Exception:
-        log.info("tasks: active decisions skipped", exc_info=True)
-        return ""
+    rows = []
+    for r in board.get("active") or []:
+        try:
+            task, _ = svc.show(r["id"])
+        except Exception:
+            log.info("tasks: decisions of %s skipped", r.get("id"),
+                     exc_info=True)
+            continue
+        for ln in decisions.decision_lines(task.log_lines)[:per_task]:
+            ts, text = decisions.split(ln)
+            rows.append({"task_id": task.id, "ts": ts, "text": text})
     if not rows:
         return ""
+    # Stable: same-minute lines keep their log order.
+    rows.sort(key=lambda d: d["ts"], reverse=True)
     return ("\n**Decisions on record (active tasks; do not ask again):**\n"
-            + "\n".join(decisions.show(r) for r in rows))
+            + "\n".join(decisions.show(r) for r in rows[:limit]))
 
 
 def _check_cheap_gates(svc, providers) -> list[str]:

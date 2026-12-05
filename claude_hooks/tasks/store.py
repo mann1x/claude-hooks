@@ -330,30 +330,6 @@ class TaskIndex:
         scored.sort(key=lambda s: s[0], reverse=True)
         return scored[:k]
 
-    def recent_decisions(self, project: str, task_ids: Sequence[str], *,
-                         per_task: int = 2, limit: int = 6) -> list[dict]:
-        """The newest decisions of the given tasks, newest first."""
-        if not task_ids:
-            return []
-        marks = ", ".join("?" for _ in task_ids)
-        sql = self._q(f"SELECT task_id, ts, text FROM task_decisions "
-                      f"WHERE project = ? AND task_id IN ({marks}) "
-                      "ORDER BY ts DESC")
-
-        def fn(cur):
-            cur.execute(sql, (project, *task_ids))
-            return [dict(zip(("task_id", "ts", "text"), r))
-                    for r in cur.fetchall()]
-        out, per = [], {}
-        for row in self._run(fn):
-            if per.get(row["task_id"], 0) >= per_task:
-                continue
-            per[row["task_id"]] = per.get(row["task_id"], 0) + 1
-            out.append(row)
-            if len(out) >= limit:
-                break
-        return out
-
     def hashes(self, project: str) -> dict[str, str]:
         sql = self._q("SELECT id, file_hash FROM tasks WHERE project = ?")
 
