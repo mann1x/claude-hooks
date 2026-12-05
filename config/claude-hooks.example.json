@@ -248,11 +248,19 @@
         "require_observation_type": null,
         "max_age_days": null,
         "require_tags": []
+      },
+      "project_scope": {
+        "enabled": true,
+        "same_project_boost": 0.05,
+        "other_project_penalty": 0.03,
+        "min_similarity": 0.55,
+        "over_fetch_factor": 3
       }
     },
     "session_start": {
       "enabled": true,
       "show_status_line": true,
+      "memory_index_warning": true,
       "compact_recall": true,
       "compact_recall_query": "session context, key decisions, and important patterns"
     },
@@ -326,7 +334,12 @@
       "stop_nudge": true,
       "mirror_builtin": true,
       "read_only_worktrees": [],
-      "unblock_mail": true
+      "unblock_mail": true,
+      "decisions": true,
+      "decision_k": 3,
+      "decision_min_score": 0.56,
+      "decision_capture": true,
+      "session_decisions": 6
     },
     "claudemem_reindex": {
       "_comment": "Not recommended: claudemem was queried 2 times in 8 months on solidpc while its index cost continuous embedding and Opus enrichment tokens. See README 'Claudemem auto-reindex'.",

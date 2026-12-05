@@ -148,6 +148,22 @@ want to clear:
 `hyde_cache.clear()` is also exported for tests / future
 self-cleaning hooks.
 
+## Same-project ranking (`project_scope`)
+
+On by default (ch-36). Each provider's hits are over-fetched
+(`over_fetch_factor`, 3) and re-ranked by cosine similarity: +0.05 for a
+memory whose `metadata.cwd` is the session's project or below it, −0.03
+for one recorded in another project, nothing for a memory with no cwd
+(hand-written ones). Hits under `min_similarity` (0.55) are dropped.
+Only for providers whose `_distance` is a cosine distance (pgvector);
+others keep their order. The HyDE pass is ranked the same way before
+its raw-first merge.
+
+Measured on the qwen3-embedding store (2026-12-05): on-topic hits score
+0.65–0.76 and other projects' turns still reach 0.62–0.67, so a floor
+alone cannot keep the home-lab turns out; ranking has to prefer the
+session's project. `"project_scope": false` turns it off.
+
 ## Interaction with `metadata_filter`
 
 `metadata_filter` (port 2 from thedotmack/claude-mem) gates recall by

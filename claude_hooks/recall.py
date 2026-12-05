@@ -229,6 +229,9 @@ def run_recall(
     filter_cfg = hook_cfg.get("metadata_filter") or {}
     filter_enabled = bool(filter_cfg.get("enabled", False))
     over_fetch = int(filter_cfg.get("over_fetch_factor", 4)) if filter_enabled else 1
+    scope_cfg = project_scope_settings(hook_cfg)
+    if scope_cfg["enabled"]:
+        over_fetch = max(over_fetch, int(scope_cfg["over_fetch_factor"]))
 
     from claude_hooks._parallel import parallel_map
 
@@ -242,6 +245,8 @@ def run_recall(
         filtered = _apply_metadata_filter(
             list(mems or []), filter_cfg, cwd=cwd,
         ) if filter_enabled else list(mems or [])
+        if scope_cfg["enabled"]:
+            filtered = rank_by_project(filtered, provider, scope_cfg, cwd=cwd)
         return (provider.name, filtered[:k])
 
     raw_hits_by_provider: dict[str, list[Memory]] = {}
@@ -296,11 +301,16 @@ def run_recall(
             def _refined_recall(provider):
                 pcfg = (config.get("providers") or {}).get(provider.name) or {}
                 k = int(pcfg.get("recall_k", 5))
-                refined = provider.recall(search_query, k=k)
+                fetch = k * (int(scope_cfg["over_fetch_factor"])
+                             if scope_cfg["enabled"] else 1)
+                refined = provider.recall(search_query, k=fetch)
                 if not refined:
                     return (provider.name, k, [])
                 for m in refined:
                     m.source_provider = provider.name
+                if scope_cfg["enabled"]:
+                    refined = rank_by_project(refined, provider, scope_cfg,
+                                              cwd=cwd)[:k]
                 return (provider.name, k, refined)
 
             refined_results = parallel_map(
@@ -465,6 +475,69 @@ def _truncate(text: str, max_chars: int) -> str:
 # ------------------------------------------------------------------ #
 # Metadata filter — port 2 from thedotmack/claude-mem
 # ------------------------------------------------------------------ #
+#: Same-project ranking (ch-36, backup_models #2584). Measured on the
+#: qwen3-embedding store (2026-12-05): on-topic hits score 0.65-0.76 and
+#: other projects' still reach 0.62-0.67, so a floor alone cannot drop
+#: them; ranking has to prefer the session's own project. Memories with
+#: no recorded cwd (hand-written ones) are neither boosted nor penalised.
+PROJECT_SCOPE_DEFAULTS = {
+    "enabled": True,
+    "same_project_boost": 0.05,
+    "other_project_penalty": 0.03,
+    "min_similarity": 0.55,
+    "over_fetch_factor": 3,
+}
+
+
+def project_scope_settings(hook_cfg: dict) -> dict:
+    raw = hook_cfg.get("project_scope")
+    if isinstance(raw, bool):
+        raw = {"enabled": raw}
+    return {**PROJECT_SCOPE_DEFAULTS, **(raw or {})}
+
+
+def _norm_path(p: str) -> str:
+    return str(p or "").replace("\\", "/").rstrip("/").lower()
+
+
+def same_project(memory_cwd: str, cwd: str) -> Optional[bool]:
+    """True when the memory was recorded in this project (its cwd is the
+    session's or below it), False for another recorded cwd, None when
+    either is unknown."""
+    m, c = _norm_path(memory_cwd), _norm_path(cwd)
+    if not m or not c:
+        return None
+    return m == c or m.startswith(c + "/")
+
+
+def rank_by_project(memories: list, provider, scope: dict, *,
+                    cwd: str = "") -> list:
+    """Re-rank one provider's hits by similarity adjusted for project:
+    + ``same_project_boost`` for this project's, − ``other_project_penalty``
+    for another's; drop hits below ``min_similarity``. Only for providers
+    whose ``_distance`` is a cosine distance; others keep their order."""
+    if getattr(provider, "vector_distance", None) != "cosine":
+        return memories
+    floor = float(scope["min_similarity"])
+    boost = float(scope["same_project_boost"])
+    penalty = float(scope["other_project_penalty"])
+    scored = []
+    for i, m in enumerate(memories):
+        meta = m.metadata or {}
+        dist = meta.get("_distance")
+        if not isinstance(dist, (int, float)):
+            scored.append((float("-inf"), i, m))   # unknown: keep, last
+            continue
+        sim = 1.0 - float(dist)
+        if sim < floor:
+            continue
+        same = same_project(meta.get("cwd") or "", cwd)
+        adj = sim + (boost if same else -penalty if same is False else 0.0)
+        scored.append((adj, i, m))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    return [m for _, _, m in scored]
+
+
 def _apply_metadata_filter(
     memories: list[Memory],
     filter_cfg: dict,

@@ -209,6 +209,10 @@ def handle(*, event: dict, config: dict, providers: list[Provider]) -> Optional[
         parts.append(now)
     if show_status:
         parts.append(status_line)
+    from claude_hooks.memory_index_check import warning as _index_warning
+    index_warning = _index_warning(event.get("cwd", ""), config=config)
+    if index_warning:
+        parts.append(index_warning)
     if cg_block:
         parts.append(cg_block)
     if lsp_block:

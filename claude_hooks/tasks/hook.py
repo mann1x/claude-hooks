@@ -26,6 +26,7 @@ import re
 import threading
 from typing import Optional
 
+from claude_hooks.tasks import decisions
 from claude_hooks.tasks.model import OPEN_STATUSES
 from claude_hooks.tasks.render import counts_line, row_line
 
@@ -49,6 +50,18 @@ DEFAULTS = {
     "read_only_worktrees": [],
     # Closing a task mails the session of each other project it unblocks.
     "unblock_mail": True,
+    # ch-36: decision lines of task logs (claude_hooks/tasks/decisions.py).
+    # Recalled on each prompt and before every AskUserQuestion (context
+    # only, never a denial), captured from AskUserQuestion answers, and
+    # the active tasks' latest shown at SessionStart.
+    "decisions": True,
+    "decision_k": 3,
+    # Measured on backup_models (2026-12-05): the decision a question
+    # re-asks scored 0.71 (AskUserQuestion query) and 0.58 (a work prompt
+    # about it); unrelated decisions at most 0.52.
+    "decision_min_score": 0.56,
+    "decision_capture": True,
+    "session_decisions": 6,
 }
 
 _MENTION = re.compile(r"(?<![\w-])([a-z][a-z0-9]{0,7})-(\d{1,6})(?![\w-])",
@@ -94,10 +107,29 @@ def session_block(*, event: dict, config: dict, providers) -> str:
         text = render_session(board, svc.project, int(s["session_ready"]))
         if opened:
             text += "\nGates opened since last time: " + "; ".join(opened)
+        text += _active_decisions(svc, board, s)
         return text
     except Exception:
         log.warning("tasks: session block failed", exc_info=True)
         return ""
+
+
+def _active_decisions(svc, board: dict, s: dict) -> str:
+    """The active tasks' latest decisions, so a session that starts or
+    comes back from compaction does not ask them again (ch-36)."""
+    limit = int(s.get("session_decisions") or 0)
+    if not (s.get("decisions") and limit > 0 and svc.index is not None):
+        return ""
+    ids = [r["id"] for r in board.get("active") or []]
+    try:
+        rows = svc.index.recent_decisions(svc.project, ids, limit=limit)
+    except Exception:
+        log.info("tasks: active decisions skipped", exc_info=True)
+        return ""
+    if not rows:
+        return ""
+    return ("\n**Decisions on record (active tasks; do not ask again):**\n"
+            + "\n".join(decisions.show(r) for r in rows))
 
 
 def _check_cheap_gates(svc, providers) -> list[str]:
@@ -205,6 +237,7 @@ def prompt_block(*, event: dict, config: dict, providers) -> str:
     if not svc.initialised:
         return ""
     parts: list[str] = []
+    found: list[str] = []
     shown: set[str] = set()
     if s["prompt_mentions"]:
         prefixes = {svc.dir.prefix}
@@ -243,13 +276,103 @@ def prompt_block(*, event: dict, config: dict, providers) -> str:
             ranked.sort(key=lambda x: x[0], reverse=True)
             for score, row in ranked[:int(s["recall_k"])]:
                 parts.append(f"- {row_line(row)} ({score:.2f})")
+            if vec and s["decisions"]:
+                found = decision_hits(svc, vec, s)
         except StopIteration:
             pass
         except Exception:
             log.info("tasks: semantic task recall skipped", exc_info=True)
-    if not parts:
+    out = []
+    if parts:
+        out.append("**Tasks related to this prompt:**\n" + "\n".join(parts))
+    if found:
+        out.append(DECISIONS_HEAD + "\n".join(found))
+    return "\n".join(out)
+
+
+DECISIONS_HEAD = "**Decisions on record related to this prompt:**\n"
+
+
+def decision_hits(svc, vec, s: dict) -> list[str]:
+    """Decision lines of this project scoring at least
+    ``decision_min_score`` against ``vec``, as bullets."""
+    try:
+        hits = svc.index.similar_decisions(
+            vec, svc.embed_model, project=svc.project,
+            k=int(s["decision_k"]))
+    except Exception:
+        log.info("tasks: decision recall skipped", exc_info=True)
+        return []
+    floor = float(s["decision_min_score"])
+    return [decisions.show(row, score) for score, row in hits
+            if score >= floor]
+
+
+# ─── AskUserQuestion (ch-36) ─────────────────────────────────────────
+
+
+def pre_ask_block(*, event: dict, config: dict, providers) -> str:
+    """PreToolUse on ``AskUserQuestion``: the decisions already on record
+    that match the pending question, as context. Never a denial (owner,
+    2026-12-05): a stale decision must stay open to revisit."""
+    s = settings(config)
+    if not (s["enabled"] and s["decisions"]):
         return ""
-    return "**Tasks related to this prompt:**\n" + "\n".join(parts)
+    query = decisions.query_of(event.get("tool_input") or {})
+    if len(query) < 10:
+        return ""
+    try:
+        svc = _service(event, config, providers, embed=True)
+        if not (svc.initialised and svc.index is not None and svc.embedder):
+            return ""
+        vec = svc.embedder(query[:2000])
+        found = decision_hits(svc, vec, s) if vec else []
+    except Exception:
+        log.info("tasks: pre-ask decision check skipped", exc_info=True)
+        return ""
+    if not found:
+        return ""
+    return ("**Before asking: decisions already on record that may answer "
+            "this question.** If one does, use it and do not ask; ask only "
+            "what it leaves open, and say which decision you are "
+            "revisiting.\n" + "\n".join(found))
+
+
+def capture_answers(*, event: dict, config: dict, providers) -> Optional[str]:
+    """PostToolUse on ``AskUserQuestion``: write each answer into the
+    session's active task as a decision line. Returns the task id, or
+    None when nothing was written."""
+    s = settings(config)
+    if not (s["enabled"] and s["decisions"] and s["decision_capture"]):
+        return None
+    pairs = decisions.answers_of(event)
+    if not pairs:
+        return None
+    try:
+        svc = _service(event, config, providers)
+        if not svc.initialised or svc.checkout.kind == "read-only":
+            return None
+        tid = _decision_task(svc, str(event.get("session_id") or ""))
+        if not tid:
+            return None
+        for q, a in pairs:
+            svc.note(tid, decisions.log_text(q, a))
+        return tid
+    except Exception:
+        log.info("tasks: decision capture failed", exc_info=True)
+        return None
+
+
+def _decision_task(svc, session_id: str) -> Optional[str]:
+    """The active task this session last touched, else the project's most
+    recently updated active task, else None."""
+    active = list(svc.board().get("active") or [])
+    if not active:
+        return None
+    active.sort(key=lambda r: str(r.get("updated") or ""), reverse=True)
+    short = session_id[:8]
+    mine = [r for r in active if short and short in (r.get("sessions") or [])]
+    return (mine or active)[0]["id"]
 
 
 # ─── Stop nudge ──────────────────────────────────────────────────────

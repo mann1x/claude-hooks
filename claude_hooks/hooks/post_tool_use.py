@@ -91,6 +91,10 @@ def handle(*, event: dict, config: dict,
         from claude_hooks.tasks.hook import mirror_builtin
         mirror_builtin(event=event, config=config, providers=providers)
         return None
+    if tool_name == "AskUserQuestion":
+        from claude_hooks.tasks.hook import capture_answers
+        capture_answers(event=event, config=config, providers=providers)
+        return None
     if tool_name not in _FILE_EDITING_TOOLS:
         return None
 

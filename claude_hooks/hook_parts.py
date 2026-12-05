@@ -126,6 +126,8 @@ def _context(event_name: str, parts: list[str]) -> Optional[dict]:
 def _session_start(event, config, providers, keep):
     parts: list[str] = []
     if "memory" in keep:
+        from claude_hooks.memory_index_check import warning
+        parts.append(warning(event.get("cwd", ""), config=config))
         hook_cfg = (config.get("hooks") or {}).get("session_start") or {}
         source = (event.get("source") or "startup").lower()
         if source == "compact" and hook_cfg.get("compact_recall", True):
@@ -221,6 +223,10 @@ def _pre_tool_use(event, config, providers, keep):
     )
     result = (process_guard_response(event, config) if "guards" in keep
               else None)
+    if (result is None and "tasks" in keep
+            and event.get("tool_name") == "AskUserQuestion"):
+        from claude_hooks.hooks.pre_tool_use import ask_question_response
+        result = ask_question_response(event, config, providers)
     if "resources" in keep:
         result = with_resource_note(result, event, config)
     return result
@@ -231,6 +237,9 @@ def _post_tool_use(event, config, providers, keep):
                                                       "TaskUpdate"):
         from claude_hooks.tasks.hook import mirror_builtin
         mirror_builtin(event=event, config=config, providers=providers)
+    if "tasks" in keep and event.get("tool_name") == "AskUserQuestion":
+        from claude_hooks.tasks.hook import capture_answers
+        capture_answers(event=event, config=config, providers=providers)
     return None
 
 

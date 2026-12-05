@@ -59,6 +59,23 @@ _PROJECTS = """
     )
 """
 
+#: Decision-shaped log lines, one row each (ch-36,
+#: :mod:`claude_hooks.tasks.decisions`). A table of its own, never columns
+#: on ``tasks``: other hosts' older code writes that table with a fixed
+#: column list. Rows follow the task file on every upsert.
+_DECISIONS = """
+    CREATE TABLE IF NOT EXISTS task_decisions (
+        project     TEXT NOT NULL,
+        task_id     TEXT NOT NULL,
+        line_hash   TEXT NOT NULL,
+        ts          TEXT NOT NULL DEFAULT '',
+        text        TEXT NOT NULL,
+        embedding   TEXT,
+        embed_model TEXT,
+        PRIMARY KEY (project, task_id, line_hash)
+    )
+"""
+
 _INDEXES = [
     "CREATE INDEX IF NOT EXISTS tasks_status_idx ON tasks (project, status)",
     "CREATE INDEX IF NOT EXISTS tasks_updated_idx ON tasks (updated)",
@@ -69,6 +86,7 @@ _PG = [
     + "        archived    BOOLEAN NOT NULL DEFAULT FALSE,\n"
       "        PRIMARY KEY (project, id)\n    )",
     _PROJECTS,
+    _DECISIONS,
     *_INDEXES,
 ]
 
@@ -77,6 +95,7 @@ _SQLITE = [
     + "        archived    INTEGER NOT NULL DEFAULT 0,\n"
       "        PRIMARY KEY (project, id)\n    )",
     _PROJECTS,
+    _DECISIONS,
     *_INDEXES,
 ]
 
@@ -90,6 +109,8 @@ COLUMNS = (
 )
 
 PROJECT_COLUMNS = ("project", "prefix", "root", "host", "updated")
+
+DECISION_COLUMNS = ("project", "task_id", "line_hash", "ts", "text")
 
 
 def statements(dialect: str) -> list[str]:

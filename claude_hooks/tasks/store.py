@@ -17,6 +17,7 @@ from typing import Any, Iterable, Optional, Sequence
 from claude_hooks.mailbox.filters import Page, like_pattern, split_terms
 from claude_hooks.mailbox.store import _cursor
 from claude_hooks.tasks import schema
+from claude_hooks.tasks import decisions
 from claude_hooks.tasks.model import Task, stamp
 
 log = logging.getLogger("claude_hooks.tasks.store")
@@ -232,6 +233,11 @@ class TaskIndex:
             f"({', '.join('?' for _ in cols)}) "
             f"ON CONFLICT (project, id) DO UPDATE SET {sets}")
         self._run(lambda cur: cur.execute(sql, tuple(values[c] for c in cols)))
+        try:
+            self.sync_decisions(project, task.id, task.log_lines)
+        except Exception:
+            log.info("tasks: decision index not updated for %s", task.id,
+                     exc_info=True)
 
     def upsert_many(self, project: str, items: Iterable[tuple]) -> int:
         n = 0
@@ -242,7 +248,111 @@ class TaskIndex:
 
     def delete(self, project: str, task_id: str) -> None:
         sql = self._q("DELETE FROM tasks WHERE project = ? AND id = ?")
-        self._run(lambda cur: cur.execute(sql, (project, task_id)))
+        gone = self._q("DELETE FROM task_decisions "
+                       "WHERE project = ? AND task_id = ?")
+
+        def fn(cur):
+            cur.execute(sql, (project, task_id))
+            cur.execute(gone, (project, task_id))
+        self._run(fn)
+
+    # ─── decisions (ch-36) ───────────────────────────────────────────
+
+    def sync_decisions(self, project: str, task_id: str,
+                       log_lines: Sequence[str]) -> int:
+        """Make the task's decision rows match its log: add new
+        decision-shaped lines (unembedded), drop vanished ones. Returns
+        how many were added."""
+        want = {}
+        for ln in decisions.decision_lines(log_lines):
+            ts, text = decisions.split(ln)
+            want[decisions.line_hash(ln)] = (ts, text)
+        have_sql = self._q("SELECT line_hash FROM task_decisions "
+                           "WHERE project = ? AND task_id = ?")
+        add_sql = self._q(
+            "INSERT INTO task_decisions (project, task_id, line_hash, ts, "
+            "text) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (project, task_id, line_hash) DO NOTHING")
+        drop_sql = self._q("DELETE FROM task_decisions WHERE project = ? "
+                           "AND task_id = ? AND line_hash = ?")
+
+        def fn(cur):
+            cur.execute(have_sql, (project, task_id))
+            have = {r[0] for r in cur.fetchall()}
+            for h in have - set(want):
+                cur.execute(drop_sql, (project, task_id, h))
+            new = [h for h in want if h not in have]
+            for h in new:
+                cur.execute(add_sql, (project, task_id, h, *want[h]))
+            return len(new)
+        return self._run(fn)
+
+    def decisions_needing_embedding(self, model: str, *, project: str,
+                                    limit: int = 50) -> list[dict]:
+        cols = ("task_id", "line_hash", "text")
+        sql = self._q(
+            f"SELECT {', '.join(cols)} FROM task_decisions "
+            "WHERE project = ? AND (embedding IS NULL OR embed_model IS NULL "
+            "OR embed_model <> ?) ORDER BY ts DESC LIMIT ?")
+
+        def fn(cur):
+            cur.execute(sql, (project, model, limit))
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+        return self._run(fn)
+
+    def set_decision_embedding(self, project: str, task_id: str,
+                               line_hash: str, vec: Sequence[float], *,
+                               model: str) -> None:
+        sql = self._q("UPDATE task_decisions SET embedding = ?, "
+                      "embed_model = ? WHERE project = ? AND task_id = ? "
+                      "AND line_hash = ?")
+        self._run(lambda cur: cur.execute(
+            sql, (pack_vec(vec), model, project, task_id, line_hash)))
+
+    def similar_decisions(self, vec: Sequence[float], model: str, *,
+                          project: str, k: int = 3
+                          ) -> list[tuple[float, dict]]:
+        cols = ("task_id", "ts", "text", "embedding")
+        sql = self._q(f"SELECT {', '.join(cols)} FROM task_decisions "
+                      "WHERE project = ? AND embed_model = ? "
+                      "AND embedding IS NOT NULL")
+
+        def fn(cur):
+            cur.execute(sql, (project, model))
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+        scored = []
+        for row in self._run(fn):
+            try:
+                v = unpack_vec(row.pop("embedding"))
+            except (ValueError, struct.error):
+                continue
+            scored.append((cosine(vec, v), row))
+        scored.sort(key=lambda s: s[0], reverse=True)
+        return scored[:k]
+
+    def recent_decisions(self, project: str, task_ids: Sequence[str], *,
+                         per_task: int = 2, limit: int = 6) -> list[dict]:
+        """The newest decisions of the given tasks, newest first."""
+        if not task_ids:
+            return []
+        marks = ", ".join("?" for _ in task_ids)
+        sql = self._q(f"SELECT task_id, ts, text FROM task_decisions "
+                      f"WHERE project = ? AND task_id IN ({marks}) "
+                      "ORDER BY ts DESC")
+
+        def fn(cur):
+            cur.execute(sql, (project, *task_ids))
+            return [dict(zip(("task_id", "ts", "text"), r))
+                    for r in cur.fetchall()]
+        out, per = [], {}
+        for row in self._run(fn):
+            if per.get(row["task_id"], 0) >= per_task:
+                continue
+            per[row["task_id"]] = per.get(row["task_id"], 0) + 1
+            out.append(row)
+            if len(out) >= limit:
+                break
+        return out
 
     def hashes(self, project: str) -> dict[str, str]:
         sql = self._q("SELECT id, file_hash FROM tasks WHERE project = ?")

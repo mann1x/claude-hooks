@@ -135,10 +135,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "max_age_days": None,
                 "require_tags": [],
             },
+            # ch-36: rank each provider's hits by cosine similarity with
+            # + boost for the session's project, - penalty for another
+            # recorded one, and drop hits below the floor
+            # (recall.PROJECT_SCOPE_DEFAULTS has the measurements).
+            "project_scope": {
+                "enabled": True,
+                "same_project_boost": 0.05,
+                "other_project_penalty": 0.03,
+                "min_similarity": 0.55,
+                "over_fetch_factor": 3,
+            },
         },
         "session_start": {
             "enabled": True,
             "show_status_line": True,
+            # One line when MEMORY.md is longer than Claude Code loads.
+            "memory_index_warning": True,
             "compact_recall": True,
             "compact_recall_query": "session context, key decisions, and important patterns",
         },

@@ -315,7 +315,7 @@ HOOK_TEMPLATE = {
 PRE_TOOL_USE_TEMPLATE = {
     "PreToolUse": [
         {
-            "matcher": "Bash|Edit|Write|MultiEdit|Monitor|Grep",
+            "matcher": "Bash|Edit|Write|MultiEdit|Monitor|Grep|AskUserQuestion",
             "hooks": [
                 {
                     "type": "command",
@@ -338,7 +338,7 @@ PRE_TOOL_USE_TEMPLATE = {
 POST_TOOL_USE_TEMPLATE = {
     "PostToolUse": [
         {
-            "matcher": "Edit|Write|MultiEdit|TaskCreate|TaskUpdate",
+            "matcher": "Edit|Write|MultiEdit|TaskCreate|TaskUpdate|AskUserQuestion",
             "hooks": [
                 {
                     "type": "command",

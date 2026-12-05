@@ -37,6 +37,13 @@ from claude_hooks.tasks.store import TaskIndex, embed_text
 log = logging.getLogger("claude_hooks.tasks")
 
 STATE_FILE = ".index-state.json"
+#: Key in the state file recording that the decision index (ch-36) was
+#: filled from every file; bump the version to refill it.
+DECISIONS_KEY = "_decisions"
+DECISIONS_VERSION = 1
+#: A decision is embedded with its task id, at most this long (the
+#: embedder runs on CPU; payload is the cost).
+DECISION_EMBED_CHARS = 600
 #: What may appear in the task folder that is not a task. Per-host state
 #: now lives under ``~/.claude`` (``files.state_dir_for``); its old names
 #: stay listed for folders that still hold a copy from before the move.
@@ -388,6 +395,10 @@ class TaskService:
         new_state: dict = {}
         known = self.index.hashes(self.project)
         seen: set[str] = set()
+        # ch-36: the decision index came after the task index, so files
+        # unchanged since then are read once to fill it.
+        backfill = state.get(DECISIONS_KEY) != DECISIONS_VERSION
+        backfilled = True
         for tf in self.dir.scan():
             stats.scanned += 1
             key = f"{tf.mtime_ns}:{tf.size}:{int(tf.archived)}"
@@ -399,6 +410,17 @@ class TaskService:
             if not force and h is not None and known.get(tf.id) == h:
                 seen.add(tf.id)
                 new_state[tf.id] = [key, h]
+                if backfill:
+                    try:
+                        task = Task.from_markdown(
+                            tf.path.read_text(encoding="utf-8"),
+                            source=str(tf.path))
+                        self.index.sync_decisions(self.project, task.id,
+                                                  task.log_lines)
+                    except Exception:
+                        backfilled = False
+                        log.info("tasks: decision backfill failed for %s",
+                                 tf.id, exc_info=True)
                 continue
             try:
                 text = tf.path.read_text(encoding="utf-8")
@@ -422,6 +444,8 @@ class TaskService:
         for gone in set(known) - seen:
             self.index.delete(self.project, gone)
             stats.removed += 1
+        if backfilled:
+            new_state[DECISIONS_KEY] = DECISIONS_VERSION
         try:
             from claude_hooks.tasks.files import write_state
             write_state(self.dir.dir, STATE_FILE, new_state)
@@ -447,6 +471,17 @@ class TaskService:
             self.index.set_embedding(self.project, task.id, vec,
                                      file_hash=file_hash(text),
                                      model=self.embed_model)
+            n += 1
+        for row in self.index.decisions_needing_embedding(
+                self.embed_model, project=self.project,
+                limit=max(0, limit - n)):
+            vec = self.embedder(f"{row['task_id']}: {row['text']}"[
+                :DECISION_EMBED_CHARS])
+            if not vec:
+                break
+            self.index.set_decision_embedding(
+                self.project, row["task_id"], row["line_hash"], vec,
+                model=self.embed_model)
             n += 1
         return n
 

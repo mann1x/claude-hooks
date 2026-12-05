@@ -67,6 +67,22 @@ def with_resource_note(result: Optional[dict], event: dict,
     return result
 
 
+def ask_question_response(event: dict, config: dict,
+                          providers) -> Optional[dict]:
+    """Decisions on record that match a pending ``AskUserQuestion``, as
+    context; never a denial (ch-36)."""
+    try:
+        from claude_hooks.tasks.hook import pre_ask_block
+        block = pre_ask_block(event=event, config=config, providers=providers)
+    except Exception:
+        log.debug("pre-ask decision check failed", exc_info=True)
+        return None
+    if not block:
+        return None
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                   "additionalContext": block}}
+
+
 def _handle(*, event: dict, config: dict, providers: list[Provider]) -> Optional[dict]:
     hook_cfg = (config.get("hooks") or {}).get("pre_tool_use") or {}
     tool_name = event.get("tool_name", "")
@@ -78,6 +94,9 @@ def _handle(*, event: dict, config: dict, providers: list[Provider]) -> Optional
     guarded = process_guard_response(event, config)
     if guarded is not None:
         return guarded
+
+    if tool_name == "AskUserQuestion":
+        return ask_question_response(event, config, providers)
 
     # Stage 0: code_graph symbol lookup on Grep. Cheap when the pattern
     # isn't symbol-shaped (early reject); when it is, a single dict

@@ -16,6 +16,20 @@ release with the auto-generated source archive
 
 ## [Unreleased]
 
+### Added
+- **Owner decisions are found again before they are re-asked**
+  (backup_models #2584). Decision lines in task logs are indexed one by
+  one, recalled on each prompt and before every `AskUserQuestion` (as
+  context, never a denial), and the active tasks' latest are shown at
+  SessionStart, compaction included. An `AskUserQuestion` answer is
+  written into the session's active task as a decision line. The
+  `PreToolUse` and `PostToolUse` matchers gain `AskUserQuestion`.
+- **Same-project recall ranking**: memories from the session's project
+  rank above other projects', with a similarity floor
+  (`hooks.user_prompt_submit.project_scope`).
+- **One SessionStart line when MEMORY.md is longer than Claude Code
+  loads**, naming how many index lines are unseen.
+
 ## [2.2.0] — 2026-11-30
 
 ### Changed

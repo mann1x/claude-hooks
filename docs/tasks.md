@@ -297,6 +297,10 @@ All of these are on by default on every OS. Each has a switch under
 | UserPromptSubmit | the tasks most similar to the prompt, open ones first | `prompt_recall`, `recall_k`, `recall_min_score` |
 | Stop | block once when the turn edited files while a task is active and no task tool ran | `stop_nudge` |
 | PostToolUse | mirror Claude Code's own `TaskCreate` / `TaskUpdate` into the list | `mirror_builtin` |
+| UserPromptSubmit | decision lines from any task log most similar to the prompt, shown as written | `decisions`, `decision_k`, `decision_min_score` |
+| PreToolUse (`AskUserQuestion`) | decisions already on record that match the pending question, as context (never a denial) | `decisions` |
+| PostToolUse (`AskUserQuestion`) | each answer written to the session's active task as `owner DECISION (AskUserQuestion): <question> → <answer>` | `decision_capture` |
+| SessionStart (compaction too) | the active tasks' latest decisions, at most 6 | `session_decisions` |
 
 Notes on the hooks:
 
@@ -314,11 +318,32 @@ Notes on the hooks:
   | off-topic prompts | ≤ 0.44 |
 
   Re-measure after an embedder change.
+- **Decisions are indexed line by line** (backup_models #2584, ch-36).
+  A task's own embedding carries only its 2 newest log lines, so an
+  owner decision forty entries down never matched a prompt, and a
+  compacted session asked the owner a third time. A log line counts as
+  a decision when it matches `DECISION_RX` in
+  `claude_hooks/tasks/decisions.py` (decision, decided, approved,
+  agreed, ruling, owner/user chose, said …; about 5% of log lines). Each
+  goes into `task_decisions` (a table beside `tasks`, never columns on
+  it) on every upsert, and the first `reconcile()` after an upgrade
+  reads every file once to fill it (`_decisions` in the state file).
+  The background embedding pass embeds them after the tasks;
+  `claude-hooks-tasks reindex` embeds every one now. `decision_min_score`
+  is 0.56, measured on backup_models: the decision a question re-asked
+  scored 0.71 against the question and 0.58 against a work prompt about
+  it; unrelated decisions scored at most 0.52.
+- **An `AskUserQuestion` answer is written to the active task** the
+  session last touched, else the project's most recently updated active
+  one; with no active task nothing is written. The pre-ask check only
+  adds context, so a decision that is out of date can still be asked
+  again.
 - **The Stop nudge fires once per change:** once per (active tasks,
   edited files) per session, and never on a continuation. With unread
   mail it joins the mail nudge in one block.
-- **The mirror needs the PostToolUse matcher** to include
-  `TaskCreate|TaskUpdate`. `install.py` writes it, and `deploy.py`
+- **The mirror and the decision capture need the PostToolUse matcher**
+  to include `TaskCreate|TaskUpdate|AskUserQuestion` (and the pre-ask
+  check `AskUserQuestion` in the PreToolUse one). `install.py` writes it, and `deploy.py`
   reconciles an older one.
 - **`hooks.tasks.enabled: false`** turns off the hooks and the MCP
   tools.
