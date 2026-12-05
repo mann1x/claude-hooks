@@ -26,6 +26,7 @@ import json
 import math
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -148,7 +149,7 @@ def report(cases: list[dict], k: int) -> str:
     def mean(name, key):
         v = [r[key] for r in rows[name]]
         return sum(v) / len(v) if v else 0.0
-    out = [f"# Recall rerank bench (ch-37)\n",
+    out = ["# Recall rerank bench (ch-37)\n",
            f"{len(cases)} prompts, {useful} with at least one related passage "
            f"in the pool; top {k}; judge grades 0/1/2.\n",
            "| arm | nDCG@k | precision@k | unrelated shown / prompt | "
@@ -192,8 +193,16 @@ def main() -> int:
         print(f"{len(cases)} prompts")
         for c in cases:
             c["pool"] = build_pool(prov, c, a.pool)
-            probs = reranker.rerank(c["prompt"], [p["text"] for p in c["pool"]],
-                                    cfg, timeout=60.0) if c["pool"] else []
+            probs = []
+            for attempt in range(6):   # a backend switch restarts it (~5 s)
+                if not c["pool"]:
+                    break
+                reranker._reset_for_tests()
+                probs = reranker.rerank(c["prompt"], [p["text"] for p in c["pool"]],
+                                        cfg, timeout=60.0)
+                if probs is not None:
+                    break
+                time.sleep(10)
             if probs is None:
                 raise SystemExit("reranker did not answer")
             c["probs"] = [round(x, 4) for x in probs]
@@ -218,3 +227,7 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def _norm(p: str) -> str:
+    return str(p or "").replace("\\", "/").rstrip("/").lower()

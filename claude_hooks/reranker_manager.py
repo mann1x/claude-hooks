@@ -57,7 +57,11 @@ class RerankerConfig(EmbeddingConfig):
     model: str = DEFAULT_MODEL
     #: The model name ``/v1/models`` and replies carry.
     alias: str = DEFAULT_ALIAS
-    batch_size: int = 1024
+    #: Tokens per batch; 0 = the per-slot ``ctx_size``. A reranker scores
+    #: each (query, document) pair in one batch, so a pair longer than the
+    #: batch is refused ("input (1253 tokens) is too large to process"):
+    #: 1024 refused 4,000-character pairs on 2026-12-05.
+    batch_size: int = 0
     #: Started with the daemon and restarted when it exits; never reaped.
     keep_alive: bool = True
 
@@ -117,7 +121,7 @@ class RerankerManager(EmbeddingManager):
             raise RuntimeError(
                 f"llamafile not found at {self.cfg.llamafile_path!r}")
         slots = max(1, int(self.cfg.n_parallel))
-        batch = str(max(64, int(self.cfg.batch_size)))
+        batch = str(max(64, int(self.cfg.batch_size or self.cfg.ctx_size)))
         cmd = [
             self.cfg.llamafile_path,
             "--server",
@@ -273,7 +277,7 @@ def config_from_dict(cfg: dict) -> RerankerConfig:
         extra_args=list(r.get("extra_args") or []),
         model=str(r.get("model") or DEFAULT_MODEL),
         alias=str(r.get("alias") or DEFAULT_ALIAS),
-        batch_size=int(r.get("batch_size") or 1024),
+        batch_size=int(r.get("batch_size") or 0),
         keep_alive=bool(r.get("keep_alive", True)),
     )
 

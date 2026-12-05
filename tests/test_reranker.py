@@ -50,6 +50,11 @@ class TestCommand:
         assert m._build_cmd()[m._build_cmd().index("-m") + 1].endswith(
             "/models/bge.gguf")
 
+    def test_batch_holds_a_whole_pair(self, tmp_path):
+        m = _reranker(tmp_path, mode="cpu")
+        cmd = m._build_cmd()
+        assert cmd[cmd.index("-ub") + 1] == cmd[cmd.index("-b") + 1] == "4096"
+
     def test_ctx_is_per_slot(self, tmp_path):
         m = _reranker(tmp_path, mode="cpu")
         m.cfg.n_parallel = 2
