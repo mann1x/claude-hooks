@@ -235,6 +235,12 @@ class TestDaemon:
         assert (m.cfg.llamafile_path, m.backend()["mode"],
                 m.backend()["device"]) == ("/r.llamafile", "vulkan", "RENOIR")
 
+    def test_another_hosts_reranker_is_not_run_here(self, tmp_path):
+        from claude_hooks import daemon
+        assert daemon._build_reranker_manager(
+            {"reranker": {"enabled": True, "url": "http://solidpc:38093"}},
+            _embedder(tmp_path)) is None
+
     def test_disabled_is_none(self, tmp_path):
         from claude_hooks import daemon
         assert daemon._build_reranker_manager({}, _embedder(tmp_path)) is None

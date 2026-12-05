@@ -286,4 +286,7 @@ def config_from_dict(cfg: dict) -> RerankerConfig:
 
 
 def enabled(cfg: dict) -> bool:
-    return bool(((cfg or {}).get("reranker") or {}).get("enabled"))
+    """A reranker the daemon runs here: on, and not another host's
+    (``reranker.url`` set means use that one, e.g. pandorum -> solidpc)."""
+    r = (cfg or {}).get("reranker") or {}
+    return bool(r.get("enabled")) and not r.get("url")
