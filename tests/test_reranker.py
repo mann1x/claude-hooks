@@ -7,15 +7,25 @@ import time
 
 import pytest
 
-from claude_hooks import reranker, reranker_manager as rm
+from claude_hooks import rerank_limits, reranker, reranker_manager as rm
 from claude_hooks.embedding_manager import EmbeddingConfig, EmbeddingManager
 
 
 @pytest.fixture(autouse=True)
-def _fresh_client():
+def _fresh_client(monkeypatch):
     reranker._reset_for_tests()
+    # No server probes in tests: an unknown window cuts nothing.
+    monkeypatch.setattr(rerank_limits, "limits_for",
+                        lambda base, model, **kw: rerank_limits.Limits())
     yield
     reranker._reset_for_tests()
+
+
+def _serve(monkeypatch, fake, used=0):
+    """Stand in for the server: ``fake(url, q, docs, timeout, model)``
+    gives logits; ``used`` the reported prompt tokens."""
+    monkeypatch.setattr(reranker, "rerank_call",
+                        lambda *a, **k: (fake(*a, **k), used))
 
 
 def _embedder(tmp_path, **kw) -> EmbeddingManager:
@@ -175,28 +185,30 @@ class TestClient:
         def fake(url, q, docs, timeout, model):
             seen.update(url=url, docs=docs, model=model)
             return [-3.0, 1.0]
-        monkeypatch.setattr(reranker, "rerank_raw", fake)
+        _serve(monkeypatch, fake)
         probs = reranker.rerank("q", ["x" * 5000, "b"], ON)
         assert probs[1] > 0.7 > probs[0]
         assert seen["url"] == "http://solidpc:38093/v1/rerank"
-        assert len(seen["docs"][0]) == reranker.DEFAULT_MAX_CHARS
+        assert len(seen["docs"][0]) == 5000          # unknown window: no cut
         assert seen["model"] == rm.DEFAULT_ALIAS
 
-    def test_a_too_long_pair_is_resent_shorter(self, monkeypatch):
+    def test_a_too_long_pair_teaches_the_window(self, monkeypatch):
         import io
         import urllib.error
         sent = []
 
         def fake(url, q, docs, timeout, model):
-            sent.append(len(docs[0]))
+            sent.append(len(q) + len(docs[0]))
             if len(sent) == 1:
-                raise urllib.error.HTTPError(
-                    url, 400, "Bad Request", {}, io.BytesIO(
-                        b'{"error":{"type":"exceed_context_size_error"}}'))
+                raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(
+                    b'{"error":{"type":"exceed_context_size_error",'
+                    b'"n_prompt_tokens":2400,"n_ctx":1024}}'))
             return [1.0]
-        monkeypatch.setattr(reranker, "rerank_raw", fake)
-        assert reranker.rerank("q", ["x" * 5000], ON) is not None
-        assert sent == [reranker.DEFAULT_MAX_CHARS, reranker.DEFAULT_MAX_CHARS // 2]
+        _serve(monkeypatch, fake)
+        assert reranker.rerank("q " * 20, ["word " * 2000], ON) is not None
+        # the second pair fits 1024 tokens at the ratio the refusal showed
+        ratio = sent[0] / 2400
+        assert sent[1] <= (1024 - rerank_limits.OVERHEAD_TOKENS) * ratio
         assert reranker.available(ON)
 
     def test_failure_cools_down(self, monkeypatch):
@@ -205,15 +217,14 @@ class TestClient:
         def boom(*a, **k):
             calls.append(1)
             raise OSError("refused")
-        monkeypatch.setattr(reranker, "rerank_raw", boom)
+        _serve(monkeypatch, boom)
         assert reranker.rerank("q", ["a"], ON) is None
         assert reranker.rerank("q", ["a"], ON) is None
         assert calls == [1]
         assert not reranker.available(ON)
 
     def test_order_keeps_top_k_above_the_floor(self, monkeypatch):
-        monkeypatch.setattr(reranker, "rerank_raw",
-                            lambda *a, **k: [-4.0, 1.0, 0.0])
+        _serve(monkeypatch, lambda *a, **k: [-4.0, 1.0, 0.0])
         out = reranker.order("q", ["a", "b", "c"], str, ON, k=2, floor=0.1)
         assert [i for i, _ in out] == ["b", "c"]
 
@@ -298,7 +309,7 @@ class TestRecallRerank:
         assert recall.rerank_settings({"rerank": True}, ON)["enabled"] is True
 
     def test_pool_is_reordered_and_cut_to_k(self, monkeypatch):
-        monkeypatch.setattr(reranker, "rerank_raw", _fake_logits(
+        _serve(monkeypatch, _fake_logits(
             {"embedder reset": 1.0, "vulkan": 0.0}))
         pool = [_mem("pasta recipe", 0.70), _mem("vulkan device list", 0.66),
                 _mem("embedder reset restarts it", 0.60)]
@@ -311,13 +322,13 @@ class TestRecallRerank:
     def test_silent_reranker_keeps_the_pool_order(self, monkeypatch):
         def boom(*a, **k):
             raise OSError("down")
-        monkeypatch.setattr(reranker, "rerank_raw", boom)
+        _serve(monkeypatch, boom)
         pool = [_mem("a", 0.7), _mem("b", 0.6), _mem("c", 0.58)]
         assert [m.text for m in recall.rerank_pool("q", pool, 2, {"floor": 0}, ON)] \
             == ["a", "b"]
 
     def test_recall_end_to_end_reranks_the_pool(self, monkeypatch):
-        monkeypatch.setattr(reranker, "rerank_raw", _fake_logits(
+        _serve(monkeypatch, _fake_logits(
             {"embedder reset": 1.0}))
         mems = [_mem(f"note {i}", 0.80 - i * 0.01) for i in range(10)] + \
             [_mem("embedder reset restarts it", 0.60)]
@@ -353,7 +364,7 @@ class TestDecisionRerank:
 
     def test_reranked_from_a_wider_pool(self, monkeypatch):
         from claude_hooks.tasks import hook as th
-        monkeypatch.setattr(reranker, "rerank_raw", _fake_logits(
+        _serve(monkeypatch, _fake_logits(
             {"imatrix": 1.0, "ladder": -1.0}))
         hits = [(0.60, {"task_id": "bm-1", "ts": "", "text": "gpu fan curve"}),
                 (0.50, {"task_id": "bm-9", "ts": "", "text": "owner: imatrix = AC"}),

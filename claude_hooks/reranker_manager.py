@@ -207,9 +207,10 @@ def load_reference(path: Path = PROBE_REFERENCE) -> Optional[dict]:
         return None
 
 
-def rerank_raw(url: str, query: str, documents: list[str], *,
-               timeout: float = 60.0, model: str = "") -> list[float]:
-    """Scores in document order, as the server gives them (logits)."""
+def rerank_call(url: str, query: str, documents: list[str], *,
+                timeout: float = 60.0, model: str = "") -> tuple[list[float], int]:
+    """Scores in document order, as the server gives them (logits), and
+    the request's ``usage.prompt_tokens`` (0 when not reported)."""
     body = {"query": query, "documents": documents, "top_n": len(documents)}
     if model:
         body["model"] = model
@@ -222,7 +223,17 @@ def rerank_raw(url: str, query: str, documents: list[str], *,
         i = int(item["index"])
         if 0 <= i < len(scores):
             scores[i] = float(item["relevance_score"])
-    return scores
+    try:
+        used = int((d.get("usage") or {}).get("prompt_tokens") or 0)
+    except (TypeError, ValueError):
+        used = 0
+    return scores, used
+
+
+def rerank_raw(url: str, query: str, documents: list[str], *,
+               timeout: float = 60.0, model: str = "") -> list[float]:
+    """Scores in document order, as the server gives them (logits)."""
+    return rerank_call(url, query, documents, timeout=timeout, model=model)[0]
 
 
 def check_scores(url: str, reference: dict, *,

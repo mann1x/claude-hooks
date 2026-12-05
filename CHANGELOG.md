@@ -36,7 +36,8 @@ release with the auto-generated source archive
   alive for LAN clients, GPU starts checked against CPU scores.
   `claude_hooks/reranker.py` is the client; `install.py` offers embedder,
   reranker or both; `verify_deploy` runs a real rerank;
-  `claude-hooks-daemon-ctl reranker status|start`.
+  `claude-hooks-daemon-ctl reranker status|start`. Input length per pair
+  is learned from the server per model (`claude_hooks/rerank_limits.py`).
 
 ## [2.2.0] — 2026-11-30
 

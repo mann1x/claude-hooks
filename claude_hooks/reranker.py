@@ -23,21 +23,15 @@ import math
 import time
 from typing import Optional, Sequence
 
+from claude_hooks import rerank_limits
 from claude_hooks.reranker_manager import (
-    DEFAULT_ALIAS, DEFAULT_PORT, logistic, rerank_raw,
+    DEFAULT_ALIAS, DEFAULT_PORT, logistic, rerank_call,
 )
 
 log = logging.getLogger("claude_hooks.reranker")
 
-#: Characters of the query and of each document sent. jina-reranker-v2's
-#: window is 1024 tokens for the query and the document together, and one
-#: pair past it fails the whole request (HTTP 400 ``exceed_context_size``;
-#: a 247-character prompt with a 2,000-character memory came to 1051
-#: tokens). Paths and hashes run near 2 characters a token, so the pair is
-#: kept near 2,000 characters, and a refused request is resent once at
-#: half the length.
-MAX_QUERY_CHARS = 500
-DEFAULT_MAX_CHARS = 1500
+# How much text goes into each (query, document) pair is learned from the
+# server, per model: claude_hooks/rerank_limits.py (never a fixed count).
 #: How long a failed reranker is left alone before it is asked again.
 COOLDOWN_S = 60.0
 
@@ -48,7 +42,9 @@ def settings(config: Optional[dict]) -> dict:
     r = dict(((config or {}).get("reranker") or {}))
     r.setdefault("enabled", False)
     r.setdefault("timeout", 3.0)
-    r.setdefault("max_chars", DEFAULT_MAX_CHARS)
+    # An optional hard cap on characters per document, under what the
+    # server's window allows; 0 = none (the window decides).
+    r.setdefault("max_chars", 0)
     r.setdefault("daemon_ensure", True)
     return r
 
@@ -81,18 +77,28 @@ def rerank(query: str, documents: Sequence[str], config: Optional[dict], *,
             daemon_client.reranker_ensure(timeout=float(r["timeout"]) + 30.0)
         except Exception as e:  # the request below decides
             log.debug("reranker ensure failed: %s", e)
-    cut, qcut = int(r["max_chars"]), MAX_QUERY_CHARS
+    base = url_of(r)
+    model = str(r.get("alias") or DEFAULT_ALIAS)
+    lim = rerank_limits.limits_for(base, model)
+    hard = int(r.get("max_chars") or 0)
+    docs_in = [str(d or "") for d in documents]
+    if hard:
+        docs_in = [d[:hard] for d in docs_in]
     logits = None
-    for attempt in range(2):
-        docs = [str(d or "")[:cut] for d in documents]
+    for attempt in range(rerank_limits.MAX_RESENDS + 1):
+        q, docs = rerank_limits.fit(lim, query, docs_in)
         try:
-            logits = rerank_raw(f"{url_of(r)}/v1/rerank", query[:qcut], docs,
-                                timeout=float(timeout or r["timeout"]),
-                                model=str(r.get("alias") or DEFAULT_ALIAS))
+            logits, used = rerank_call(f"{base}/v1/rerank", q, docs,
+                                       timeout=float(timeout or r["timeout"]),
+                                       model=model)
+            lim.note_usage(sum(len(q) + len(d) for d in docs), used)
             break
         except Exception as e:
-            if attempt == 0 and _too_long(e):
-                cut, qcut = cut // 2, qcut // 2
+            body = _body(e)
+            if (attempt < rerank_limits.MAX_RESENDS
+                    and rerank_limits.is_size_refusal(getattr(e, "code", None), body)):
+                rerank_limits.learn_refusal(
+                    lim, body, max(len(q) + len(d) for d in docs))
                 continue
             _down_until = time.monotonic() + COOLDOWN_S
             log.info("reranker unavailable (%s); not asked for %.0f s",
@@ -103,15 +109,11 @@ def rerank(query: str, documents: Sequence[str], config: Optional[dict], *,
     return [logistic(x) for x in logits]
 
 
-def _too_long(e: Exception) -> bool:
-    """The server refused a pair past the model's window."""
-    if getattr(e, "code", None) not in (400, 500):
-        return False
+def _body(e: Exception) -> str:
     try:
-        body = e.read().decode("utf-8", "replace")  # type: ignore[attr-defined]
+        return e.read().decode("utf-8", "replace")  # type: ignore[attr-defined]
     except Exception:
-        return False
-    return "exceed_context" in body or "too large" in body or "context size" in body
+        return ""
 
 
 def order(query: str, items: Sequence, text_of, config: Optional[dict], *,
@@ -133,3 +135,4 @@ def order(query: str, items: Sequence, text_of, config: Optional[dict], *,
 def _reset_for_tests() -> None:
     global _down_until
     _down_until = 0.0
+    rerank_limits.reset_for_tests()

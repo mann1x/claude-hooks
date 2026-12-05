@@ -490,7 +490,7 @@ false) it takes `llamafile_path` / `mode` / `device` / `pci` /
 directly, so with `keep_alive` (default) the daemon starts it at boot,
 restarts it when it exits and never idle-reaps it.
 
-**Window.** jina-reranker-v2 was trained at 1,024 tokens for the query and the document together; the engine caps each slot there whatever `--ctx-size` says, and one pair past it fails the whole request (HTTP 400 `exceed_context_size`). The client sends at most 500 characters of query and 1,500 of each document and resends once at half that length; the batch equals the window (a pair is scored in one batch).
+**Window.** How much text goes into each (query, document) pair is learned from the server, per model, never fixed (owner, 2026-12-05; `claude_hooks/rerank_limits.py`, after Cerebriline's `rerank-limits.ts`). The window is the smallest the server states (llama.cpp / opencoti `/props` `n_ctx` and batch sizes, `/v1/models` `meta.n_ctx_train`, TEI `/info` `max_input_length`); characters per token are measured with `/tokenize` and then every answer's `usage.prompt_tokens` (the densest text wins); each pair gets `(window − 16) × chars/token × 0.9` characters, the query at most a quarter. A size refusal (400 `exceed_context_size`, 500 "too large … batch size") teaches the window and the ratio, and the request is resent, up to 3 times. jina-reranker-v2 states 1,024 tokens (its trained window; the engine caps each slot there whatever `--ctx-size` says) and measures ~2.8 characters a token. `reranker.max_chars` is an optional hard cap below that (0 = none).
 
 **Clients.** `claude_hooks/reranker.py`: `rerank(query, docs, cfg)` gives
 one probability per document (the logistic of jina's logit; its maximum
