@@ -504,6 +504,11 @@ claude-hooks-daemon-ctl reranker status
 curl -s localhost:38093/v1/rerank -d '{"query":"q","documents":["a","b"]}'
 ```
 
+**Callers** (both off by default, both need `reranker.enabled`):
+
+- `hooks.user_prompt_submit.rerank` (`{enabled, pool: 12, floor: 0.2}`, `claude_hooks/recall.py`): each provider keeps `pool` candidates through raw recall and HyDE, and the reranker picks the top `recall_k` above `floor` (each hit carries `_rerank`). On 40 real prompts (`benchmarks/rerank/bench_recall_rerank.py`, judge deepseek-v4.1-flash): precision@5 0.695 → 0.758, unrelated hits per prompt 1.53 → 1.21, nDCG@5 0.678 → 0.778; floor 0.2 keeps 3.4 hits at precision 0.89. Cost on solidpc's iGPU: p50 1.6 s / p90 2.5 s for 15 candidates (~1.3 s at 12) per prompt.
+- `hooks.tasks.decision_rerank` (`decision_rerank_pool` 12 above cosine 0.45, `decision_rerank_floor` 0.1, `claude_hooks/tasks/hook.py:decision_hits`): replaces the 0.56 cosine floor. On 12 backup_models prompts (`bench_decision_rerank.py`) the decisions that bear on the prompt shown went 12 → 18 of 35 at the same precision.
+
 `install.py` asks on every run which local models to serve (embedder,
 reranker, both), the current setting as the default.
 

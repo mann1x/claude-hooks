@@ -65,7 +65,10 @@ DEFAULTS = {
     # ch-37: with the reranker on (``reranker.enabled``), decisions are
     # fetched from a wider pool (``decision_rerank_pool`` above
     # ``decision_rerank_min_score``) and the reranker picks the top
-    # ``decision_k`` above ``decision_rerank_floor``. Off until measured.
+    # ``decision_k`` above ``decision_rerank_floor``. Measured on 12
+    # backup_models prompts (benchmarks/rerank/results/2026-12-05-
+    # decisions): decisions that bear on the prompt shown 12 -> 18 of 35
+    # at the same precision (0.90 -> 0.91).
     "decision_rerank": False,
     "decision_rerank_pool": 12,
     "decision_rerank_min_score": 0.45,

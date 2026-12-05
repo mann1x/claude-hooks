@@ -503,11 +503,15 @@ PROJECT_SCOPE_DEFAULTS = {
 }
 
 
-#: The reranker over recall candidates (ch-37), off until measured on
-#: our own prompts. ``pool``: candidates per provider it sees; ``floor``:
-#: a probability under which a hit is dropped (jina's top out near 0.78,
-#: so keep it low: it orders well and gates poorly).
-RERANK_DEFAULTS = {"enabled": False, "pool": 15, "floor": 0.05}
+#: The reranker over recall candidates (ch-37). ``pool``: candidates per
+#: provider it sees; ``floor``: a probability under which a hit is
+#: dropped. Measured on 40 real prompts (benchmarks/rerank/results/
+#: 2026-12-05): precision@5 0.695 -> 0.758, unrelated hits shown per
+#: prompt 1.53 -> 1.21; floor 0.2 keeps 3.4 hits at precision 0.89 and
+#: loses 4 of 56 useful ones; pool 12 keeps the gain (0.747) at ~1.3 s on
+#: solidpc's iGPU (15: p50 1.6 s, p90 2.5 s). Off by default: it adds that
+#: time to every prompt.
+RERANK_DEFAULTS = {"enabled": False, "pool": 12, "floor": 0.2}
 
 
 def rerank_settings(hook_cfg: dict, config: Optional[dict] = None) -> dict:

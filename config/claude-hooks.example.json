@@ -278,6 +278,11 @@
         "other_project_penalty": 0.03,
         "min_similarity": 0.55,
         "over_fetch_factor": 3
+      },
+      "rerank": {
+        "enabled": false,
+        "pool": 12,
+        "floor": 0.2
       }
     },
     "session_start": {
@@ -362,7 +367,11 @@
       "decision_k": 3,
       "decision_min_score": 0.56,
       "decision_capture": true,
-      "session_decisions": 6
+      "session_decisions": 6,
+      "decision_rerank": false,
+      "decision_rerank_pool": 12,
+      "decision_rerank_min_score": 0.45,
+      "decision_rerank_floor": 0.1
     },
     "claudemem_reindex": {
       "_comment": "Not recommended: claudemem was queried 2 times in 8 months on solidpc while its index cost continuous embedding and Opus enrichment tokens. See README 'Claudemem auto-reindex'.",
