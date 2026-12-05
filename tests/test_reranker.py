@@ -55,6 +55,9 @@ class TestCommand:
         cmd = m._build_cmd()
         assert cmd[cmd.index("-ub") + 1] == cmd[cmd.index("-b") + 1] == "4096"
 
+    def test_default_window_is_the_models(self):
+        assert rm.config_from_dict({"reranker": {"enabled": True}}).ctx_size == 1024
+
     def test_ctx_is_per_slot(self, tmp_path):
         m = _reranker(tmp_path, mode="cpu")
         m.cfg.n_parallel = 2
@@ -90,7 +93,7 @@ class TestFollowsTheEmbedder:
         assert (c.llamafile_path, c.mode, c.device, c.vulkan_icd) == (
             "/x.llamafile", "vulkan", "RENOIR", "/icd.json")
         assert (c.port, c.host, c.ctx_size, c.keep_alive) == (
-            38093, "0.0.0.0", 4096, True)
+            38093, "0.0.0.0", 1024, True)
         assert c.control_port == 0
 
 
@@ -178,6 +181,23 @@ class TestClient:
         assert seen["url"] == "http://solidpc:38093/v1/rerank"
         assert len(seen["docs"][0]) == reranker.DEFAULT_MAX_CHARS
         assert seen["model"] == rm.DEFAULT_ALIAS
+
+    def test_a_too_long_pair_is_resent_shorter(self, monkeypatch):
+        import io
+        import urllib.error
+        sent = []
+
+        def fake(url, q, docs, timeout, model):
+            sent.append(len(docs[0]))
+            if len(sent) == 1:
+                raise urllib.error.HTTPError(
+                    url, 400, "Bad Request", {}, io.BytesIO(
+                        b'{"error":{"type":"exceed_context_size_error"}}'))
+            return [1.0]
+        monkeypatch.setattr(reranker, "rerank_raw", fake)
+        assert reranker.rerank("q", ["x" * 5000], ON) is not None
+        assert sent == [reranker.DEFAULT_MAX_CHARS, reranker.DEFAULT_MAX_CHARS // 2]
+        assert reranker.available(ON)
 
     def test_failure_cools_down(self, monkeypatch):
         calls = []

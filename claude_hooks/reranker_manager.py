@@ -59,8 +59,7 @@ class RerankerConfig(EmbeddingConfig):
     alias: str = DEFAULT_ALIAS
     #: Tokens per batch; 0 = the per-slot ``ctx_size``. A reranker scores
     #: each (query, document) pair in one batch, so a pair longer than the
-    #: batch is refused ("input (1253 tokens) is too large to process"):
-    #: 1024 refused 4,000-character pairs on 2026-12-05.
+    #: batch is refused ("input (1253 tokens) is too large to process").
     batch_size: int = 0
     #: Started with the daemon and restarted when it exits; never reaped.
     keep_alive: bool = True
@@ -258,7 +257,11 @@ def config_from_dict(cfg: dict) -> RerankerConfig:
         llamafile_path=str(r.get("llamafile_path") or e.llamafile_path),
         host=str(r.get("host") or e.host),
         port=int(r.get("port") or DEFAULT_PORT),
-        ctx_size=int(r.get("ctx_size") or 4096),
+        # jina-reranker-v2 was trained at 1024 tokens and the engine caps
+        # each slot there whatever --ctx-size says; the client keeps a
+        # (query, document) pair inside it (reranker.MAX_QUERY_CHARS /
+        # DEFAULT_MAX_CHARS).
+        ctx_size=int(r.get("ctx_size") or 1024),
         n_parallel=int(r.get("n_parallel") or 1),
         pooling="rank",
         # A reranker without the embedder (``embedding.enabled`` false)

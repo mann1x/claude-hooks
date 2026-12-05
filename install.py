@@ -4280,7 +4280,7 @@ def _setup_reranker(cfg: dict, *, non_interactive: bool, dry_run: bool) -> None:
     block = {
         "enabled": True,
         "port": int(existing.get("port") or 38093),
-        "ctx_size": int(existing.get("ctx_size") or 4096),
+        "ctx_size": int(existing.get("ctx_size") or 1024),
         "n_parallel": int(existing.get("n_parallel") or 1),
         "keep_alive": bool(existing.get("keep_alive", True)),
         "verify_backend": bool(existing.get("verify_backend", True)),

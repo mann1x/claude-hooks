@@ -29,9 +29,15 @@ from claude_hooks.reranker_manager import (
 
 log = logging.getLogger("claude_hooks.reranker")
 
-#: Characters of each document sent; jina's window is shared by the query
-#: and the document (the server runs at ``ctx_size`` 4096 tokens).
-DEFAULT_MAX_CHARS = 2000
+#: Characters of the query and of each document sent. jina-reranker-v2's
+#: window is 1024 tokens for the query and the document together, and one
+#: pair past it fails the whole request (HTTP 400 ``exceed_context_size``;
+#: a 247-character prompt with a 2,000-character memory came to 1051
+#: tokens). Paths and hashes run near 2 characters a token, so the pair is
+#: kept near 2,000 characters, and a refused request is resent once at
+#: half the length.
+MAX_QUERY_CHARS = 500
+DEFAULT_MAX_CHARS = 1500
 #: How long a failed reranker is left alone before it is asked again.
 COOLDOWN_S = 60.0
 
@@ -75,19 +81,37 @@ def rerank(query: str, documents: Sequence[str], config: Optional[dict], *,
             daemon_client.reranker_ensure(timeout=float(r["timeout"]) + 30.0)
         except Exception as e:  # the request below decides
             log.debug("reranker ensure failed: %s", e)
-    cut = int(r["max_chars"])
-    docs = [str(d or "")[:cut] for d in documents]
-    try:
-        logits = rerank_raw(f"{url_of(r)}/v1/rerank", query[:cut], docs,
-                            timeout=float(timeout or r["timeout"]),
-                            model=str(r.get("alias") or DEFAULT_ALIAS))
-    except Exception as e:
-        _down_until = time.monotonic() + COOLDOWN_S
-        log.info("reranker unavailable (%s); not asked for %.0f s", e, COOLDOWN_S)
-        return None
+    cut, qcut = int(r["max_chars"]), MAX_QUERY_CHARS
+    logits = None
+    for attempt in range(2):
+        docs = [str(d or "")[:cut] for d in documents]
+        try:
+            logits = rerank_raw(f"{url_of(r)}/v1/rerank", query[:qcut], docs,
+                                timeout=float(timeout or r["timeout"]),
+                                model=str(r.get("alias") or DEFAULT_ALIAS))
+            break
+        except Exception as e:
+            if attempt == 0 and _too_long(e):
+                cut, qcut = cut // 2, qcut // 2
+                continue
+            _down_until = time.monotonic() + COOLDOWN_S
+            log.info("reranker unavailable (%s); not asked for %.0f s",
+                     e, COOLDOWN_S)
+            return None
     if not all(math.isfinite(x) for x in logits):
         return None
     return [logistic(x) for x in logits]
+
+
+def _too_long(e: Exception) -> bool:
+    """The server refused a pair past the model's window."""
+    if getattr(e, "code", None) not in (400, 500):
+        return False
+    try:
+        body = e.read().decode("utf-8", "replace")  # type: ignore[attr-defined]
+    except Exception:
+        return False
+    return "exceed_context" in body or "too large" in body or "context size" in body
 
 
 def order(query: str, items: Sequence, text_of, config: Optional[dict], *,

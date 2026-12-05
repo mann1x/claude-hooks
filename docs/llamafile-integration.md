@@ -490,6 +490,8 @@ false) it takes `llamafile_path` / `mode` / `device` / `pci` /
 directly, so with `keep_alive` (default) the daemon starts it at boot,
 restarts it when it exits and never idle-reaps it.
 
+**Window.** jina-reranker-v2 was trained at 1,024 tokens for the query and the document together; the engine caps each slot there whatever `--ctx-size` says, and one pair past it fails the whole request (HTTP 400 `exceed_context_size`). The client sends at most 500 characters of query and 1,500 of each document and resends once at half that length; the batch equals the window (a pair is scored in one batch).
+
 **Clients.** `claude_hooks/reranker.py`: `rerank(query, docs, cfg)` gives
 one probability per document (the logistic of jina's logit; its maximum
 is about 0.78) or `None` when off or silent, and `order()` sorts, applies

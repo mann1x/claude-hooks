@@ -230,7 +230,7 @@
     "enabled": false,
     "port": 38093,
     "host": "127.0.0.1",
-    "ctx_size": 4096,
+    "ctx_size": 1024,
     "n_parallel": 1,
     "keep_alive": true,
     "verify_backend": true,
