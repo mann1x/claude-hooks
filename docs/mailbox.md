@@ -254,25 +254,50 @@ answer is a new message.
 
 ## Ringing the doorbell
 
-Mail is noticed at the recipient's next prompt or Stop, so a terminal
-sitting idle holds it until someone types there. Claude Code's own
-`SendMessage` reaches a session listed by ListAgents at once, and a
-session's ListAgents name is its mailbox alias. So the reply to
-`mailbox-send` and to a `mailbox-ack` with a note ends with the ready-made
-call, one per `alias@host` the mail reached (`doorbell()` in
+Mail is noticed at the recipient's next prompt or Stop, so an idle
+session holds it until something wakes it — which is exactly when it
+needs a doorbell. Until 2026-12-13 the send left the ringing to the
+sending session (a suggested `SendMessage`), and sessions skipped it,
+most often when the recipient looked idle. The mailbox now rings every
+message itself (`claude_hooks/mailbox/wake.py`), through the recipient's
+Claude Code inbox socket (`inbox_socket.py`, the same path the network
+API uses): a line posted there starts a turn, labelled as an automated
+notice, never as the user.
+
+- **The send rings at once.** `mailbox-send` wakes each recipient on its
+  own host (`wake_ids()`, the sender's own process skipped) and stamps
+  the message's `woken_at`; `mailbox-ack` with a note rings the original
+  sender the same way.
+- **Each host's daemon rings the rest.** `MailboxWakeThread` (in
+  `claude-hooks-daemon`) checks every `wake_interval_seconds` (5) for
+  unread mail at most `wake_window_seconds` (3600) old that nobody has
+  rung — mail sent from another host, or an inbox that was not reachable
+  at send time — and wakes its own sessions. It leaves a message alone for
+  its first 3 s, the send's own turn to ring it. A message is stamped only
+  once a session was reached; an unreachable one is retried every tick
+  inside the window. `hooks.mailbox.wake: false` turns both off.
+- **A host without Unix sockets (Windows) cannot ring.** Python there has
+  no `AF_UNIX`, so pandorum's sessions are woken by neither path.
+
+The reply to the send says what happened (`doorbell()` in
 `claude_hooks/mailbox/tools.py`):
 
 ```
-Ring the doorbell: mail waits for the recipient's next turn, so if ListAgents lists them, tell them now:
-  SendMessage({to: "backup_models", message: "I've sent you mail #2301 — check your inbox (mailbox-list)."})   # backup_models@solidpc
+Doorbell rung: backup_models@solidpc (woken through its inbox; nothing more to do).
 ```
 
-An ack's call goes to the original sender and points at `mailbox-sent`.
-There is none for a send that only queued, nor for mail to yourself. The
-mailbox does not check ListAgents itself, because it cannot see it: the
-sender skips a recipient ListAgents does not list (another host, a client
-other than Claude Code) and uses the live row's `[ref]` when a name is
-listed twice (a terminal and an offline Remote Control row).
+Any recipient it could not ring gets a `SendMessage` the sender must
+send now, idle or busy:
+
+```
+Ring the doorbell now — always, whether the recipient looks idle or busy (an idle session sees mail only when something wakes it):
+  SendMessage({to: "osync", message: "I've sent you mail #2301 — check your inbox (mailbox-list)."})   # osync@pandorum
+```
+
+A name ListAgents does not list is on another host or client, and its own
+host's daemon rings it. Use the live row's `[ref]` when a name is listed
+twice (a terminal and an offline Remote Control row). Nothing is rung for
+mail to yourself.
 
 ## Ownership
 
@@ -425,6 +450,9 @@ maintenance a function of how often someone types.
 | `maintenance_limit` | `1000` | rows per sweep, so a cohort expiring on one tick drains over hours rather than in one long transaction |
 | `registry_days` | `30` | sessions unseen this long are forgotten |
 | `archive_cap_bytes` | `10 GB` | oldest quarters dropped first |
+| `wake` | `true` | the doorbell: the send and the daemon wake recipients through their inbox socket |
+| `wake_interval_seconds` | `5` | daemon doorbell cadence; floored at 1 s |
+| `wake_window_seconds` | `3600` | the daemon rings only mail this recent |
 
 The first sweep waits 5 minutes after daemon start — the opening
 minutes compete with recall, HyDE and a cold embedder for the same

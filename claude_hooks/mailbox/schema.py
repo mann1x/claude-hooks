@@ -221,6 +221,11 @@ ADDED_REGISTRY_COLUMNS = (
 ADDED_MESSAGE_COLUMNS = (
     ("delivered_at", "TIMESTAMPTZ", "TEXT"),
     ("client_msg_id", "TEXT", "TEXT"),
+    # When the recipient's session was woken for this message (its
+    # doorbell rung through the Claude Code inbox socket): by the send
+    # itself on the recipient's host, else by that host's daemon
+    # (``claude_hooks/mailbox/wake.py``). NULL = not rung yet.
+    ("woken_at", "TIMESTAMPTZ", "TEXT"),
 )
 
 _ADDED = {"session_registry": ADDED_REGISTRY_COLUMNS,

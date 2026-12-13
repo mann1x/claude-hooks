@@ -45,15 +45,21 @@ CLOUD_HOST = "cloud"
 AS_TOOLS = frozenset({"mailbox-list", "mailbox-read", "mailbox-ack",
                       "mailbox-edit", "mailbox-cancel", "mailbox-sent"})
 
-def doorbell(targets, message: str, *, me: tuple = ()) -> str:
-    """The line telling the sender to ring the recipient's doorbell.
+def doorbell(targets, message: str, *, me: tuple = (),
+             woken=()) -> str:
+    """What the sender is told about the recipients' doorbells.
 
     Mail is noticed at the recipient's next prompt or Stop, so an idle
-    terminal sits on it; a Claude Code ``SendMessage`` wakes it now.
-    ``targets`` are ``(alias, host)`` pairs, ``me`` the caller's own;
-    the ListAgents name of a session is its alias. Empty when there is
-    nobody to wake.
+    session sits on it until something wakes it — the case a doorbell is
+    for. The send rings sessions on its own host itself (``wake.py``,
+    listed in ``woken``); each host's daemon rings its own for mail from
+    elsewhere. Any other recipient gets a ``SendMessage`` the sender must
+    send now, idle or busy (owner, 2026-12-13: sessions skipped it
+    exactly when the recipient was idle). ``targets`` are ``(alias,
+    host)`` pairs, ``me`` the caller's own; the ListAgents name of a
+    session is its alias. Empty when there is nobody to wake.
     """
+    woken = set(woken)
     seen: list[tuple] = []
     for alias, host in targets:
         key = (alias or "", host or "")
@@ -61,16 +67,59 @@ def doorbell(targets, message: str, *, me: tuple = ()) -> str:
             seen.append(key)
     if not seen:
         return ""
-    calls = "\n".join(
-        f'  SendMessage({{to: "{a}", message: {json.dumps(message, ensure_ascii=False)}}})'
-        f"   # {a}@{h}" if h else
-        f'  SendMessage({{to: "{a}", message: {json.dumps(message, ensure_ascii=False)}}})'
-        for a, h in seen)
-    return ("\n\nRing the doorbell: mail waits for the recipient's next "
-            "turn, so if ListAgents lists them, tell them now:\n" + calls
-            + "\nUse the live row's [ref] when the name is listed twice; "
-            "skip anyone ListAgents does not list (another host, another "
-            "client).")
+    rung = [k for k in seen if f"{k[0]}@{k[1]}" in woken]
+    left = [k for k in seen if k not in rung]
+    out = ""
+    if rung:
+        out += ("\n\nDoorbell rung: "
+                + ", ".join(f"{a}@{h}" for a, h in rung)
+                + " (woken through its inbox; nothing more to do).")
+    if left:
+        calls = "\n".join(
+            f'  SendMessage({{to: "{a}", message: '
+            f'{json.dumps(message, ensure_ascii=False)}}})'
+            + (f"   # {a}@{h}" if h else "")
+            for a, h in left)
+        out += ("\n\nRing the doorbell now — always, whether the recipient "
+                "looks idle or busy (an idle session sees mail only when "
+                "something wakes it):\n" + calls
+                + "\nUse the live row's [ref] when the name is listed twice. "
+                "A name ListAgents does not list is on another host or "
+                "client: its own host's claude-hooks daemon rings it.")
+    return out
+
+
+def _ring(store, ids, *, me: tuple) -> list[str]:
+    """The send's own doorbell (``wake.wake_ids``); never raises."""
+    try:
+        from claude_hooks.mailbox.identity import client_process
+        from claude_hooks.mailbox.wake import wake_ids
+        client = client_process()
+        return wake_ids(store, ids, here=host_name(), me=me,
+                        skip_pids=[client[0]] if client else [])
+    except Exception:
+        log.info("mailbox: ringing the doorbell failed", exc_info=True)
+        return []
+
+
+def _ring_slots(store, pairs, text: str, *, me: tuple) -> list[str]:
+    """Ring ``(alias, host)`` slots on this host with ``text`` (an ack
+    note: no new message, so nothing to stamp); never raises."""
+    try:
+        from claude_hooks.mailbox import inbox_socket
+        from claude_hooks.mailbox.identity import client_process
+        from claude_hooks.mailbox.wake import MAIL_NOTICE, can_wake
+        here = host_name()
+        pairs = [p for p in pairs if p[1] == here and tuple(p) != tuple(me)]
+        if not pairs or not can_wake():
+            return []
+        client = client_process()
+        return inbox_socket.wake(store.slot_rows(pairs), text, here=here,
+                                 notice=MAIL_NOTICE,
+                                 skip=[client[0]] if client else [])
+    except Exception:
+        log.info("mailbox: ringing the doorbell failed", exc_info=True)
+        return []
 
 
 _AS_PROPERTY = {"as": {
@@ -483,10 +532,11 @@ class MailboxTools:
             # A partial send has to say what it did *not* do, or the
             # confirmation is a claim about recipients that never got it.
             out += f" Skipped {describe_skipped(skipped)}."
+        me = (self.alias, self.host)
         return out + doorbell(
             [(r.alias, r.host) for r in res["recipients"]],
             f"I've sent you mail #{ids} — check your inbox (mailbox-list).",
-            me=(self.alias, self.host))
+            me=me, woken=_ring(self.store, res["ids"], me=me))
 
     def _mailbox_list(self, args: dict) -> str:
         try:
@@ -589,12 +639,16 @@ class MailboxTools:
             if res.get("from_alias"):
                 noted.setdefault((res["from_alias"], res.get("from_host")),
                                  []).append(res["id"])
-        return "\n".join(out) + "".join(
-            doorbell([who], "I've answered your mail "
-                     + ", ".join(f"#{i}" for i in mids)
-                     + " with a note — check mailbox-sent.",
-                     me=(self.alias, self.host))
-            for who, mids in noted.items())
+        me = (self.alias, self.host)
+        tail = ""
+        for who, mids in noted.items():
+            text = ("I've answered your mail "
+                    + ", ".join(f"#{i}" for i in mids)
+                    + " with a note — check mailbox-sent.")
+            woken = _ring_slots(self.store, [who], f"{me[0]}@{me[1]}: "
+                                + text, me=me)
+            tail += doorbell([who], text, me=me, woken=woken)
+        return "\n".join(out) + tail
 
     def _mailbox_edit(self, args: dict) -> str:
         res = self.store.edit(

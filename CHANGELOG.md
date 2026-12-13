@@ -17,6 +17,18 @@ release with the auto-generated source archive
 ## [Unreleased]
 
 ### Added
+- **The mailbox rings every message's doorbell itself** (owner,
+  2026-12-13). Sessions left the suggested `SendMessage` unsent, most
+  often when the recipient was idle — the one case a doorbell is for.
+  `mailbox-send` (and `mailbox-ack` with a note) now wakes recipients on
+  its own host through their Claude Code inbox socket and stamps the
+  message's new `woken_at`; each host's daemon (`MailboxWakeThread`, every
+  5 s) wakes its own sessions for unread mail nobody has rung yet, such as
+  mail sent from another host. The sender is told who was rung, and must
+  `SendMessage` any recipient neither path reached, idle or busy. Knobs
+  `hooks.mailbox.wake` / `wake_interval_seconds` / `wake_window_seconds`.
+  Windows has no `AF_UNIX` in Python, so pandorum's sessions are not woken
+  this way. See `docs/mailbox.md` "Ringing the doorbell".
 - **Owner decisions are found again before they are re-asked**
   (backup_models #2584). Decision lines in task logs are indexed one by
   one, recalled on each prompt and before every `AskUserQuestion` (as

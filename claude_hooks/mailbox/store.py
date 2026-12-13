@@ -1245,6 +1245,70 @@ class MailboxStore:
             sql, tuple(params + [self._now(), int(limit)])),
             self._rows(cur, cols))[1])
 
+    WAKE_COLUMNS = ("id", "created_at", "from_alias", "from_host",
+                    "to_alias", "to_session", "to_host", "subject")
+
+    def unwoken(self, *, ids: Optional[Sequence[int]] = None,
+                since=None, before=None, limit: int = 200) -> list[dict]:
+        """Live mail whose recipient has not been woken for it (``woken_at``
+        NULL), unread, oldest first: ``ids`` (a send just written), or
+        everything newer than ``since`` (the daemon's sweep)."""
+        self.ensure_schema()
+        where = ["woken_at IS NULL", "read_at IS NULL",
+                 "cancelled_at IS NULL", "expires_at > ?"]
+        params: list = [self._now()]
+        if ids is not None:
+            ids = [int(i) for i in ids]
+            if not ids:
+                return []
+            where.append("id IN (" + ", ".join("?" for _ in ids) + ")")
+            params += ids
+        if since is not None:
+            where.append("created_at > ?")
+            params.append(self._at(since))
+        if before is not None:
+            where.append("created_at < ?")
+            params.append(self._at(before))
+        cols = self.WAKE_COLUMNS
+        sql = self._q(f"SELECT {', '.join(cols)} FROM session_messages "
+                      f"WHERE {' AND '.join(where)} ORDER BY id LIMIT ?")
+        return self._read(lambda cur: (cur.execute(
+            sql, tuple(params + [int(limit)])), self._rows(cur, cols))[1])
+
+    def mark_woken(self, ids: Sequence[int]) -> int:
+        """Stamp ``woken_at`` on ``ids`` still unstamped; returns how many."""
+        ids = list(dict.fromkeys(int(i) for i in ids))
+        if not ids:
+            return 0
+        self.ensure_schema()
+        marks = ", ".join("?" for _ in ids)
+        with self._lock:
+            conn = self._connect()
+            try:
+                with _cursor(conn) as cur:
+                    cur.execute(self._q(
+                        "UPDATE session_messages SET woken_at = ? "
+                        f"WHERE id IN ({marks}) AND woken_at IS NULL"),
+                        tuple([self._now()] + ids))
+                    n = cur.rowcount or 0
+                conn.commit()
+            except Exception:
+                self._rollback(conn)
+                raise
+        return int(n)
+
+    def session_rows(self, session_ids: Sequence[str]) -> list[dict]:
+        """The registry rows of the given session ids (mail addressed to
+        a session rather than an alias)."""
+        sids = [s for s in dict.fromkeys(session_ids) if s]
+        if not sids:
+            return []
+        marks = ", ".join("?" for _ in sids)
+        return self._read(lambda cur: (cur.execute(self._q(
+            "SELECT " + ", ".join(schema.SESSION_COLUMNS) +
+            f" FROM session_registry WHERE session_id IN ({marks})"),
+            tuple(sids)), self._rows(cur, schema.SESSION_COLUMNS))[1])
+
     def mark_delivered(self, ids: Sequence[int],
                        mailboxes: Sequence[tuple]) -> dict:
         """Stamp ``delivered_at`` on ``ids`` when every one is mail for

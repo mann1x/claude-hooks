@@ -809,6 +809,16 @@ def serve(
     except Exception as e:
         log.warning("mailbox relay not started: %s", e)
 
+    # Mailbox doorbell: wake this host's idle sessions for mail the send
+    # could not ring itself (sent from another host, inbox unreachable).
+    try:
+        from claude_hooks.config import load_config
+        from claude_hooks.mailbox.wake import start_wake_thread
+
+        start_wake_thread(load_config(), stop_event=server.stop_event)
+    except Exception as e:
+        log.warning("mailbox wake thread not started: %s", e)
+
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

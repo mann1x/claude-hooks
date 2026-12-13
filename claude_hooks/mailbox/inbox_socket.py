@@ -129,24 +129,27 @@ def post(socket_path: str, token: str, text: str, *,
 
 
 def wake(sessions: Iterable, text: str, *, here: str,
-         post_fn=post) -> list[str]:
+         post_fn=post, notice: str = NOT_THE_USER,
+         skip: Iterable = ()) -> list[str]:
     """Post ``text`` to each live session in ``sessions`` (mailbox
     ``Session`` rows or dicts) on host ``here``; return the ``alias@host``
     of each one reached. Soft: a session that cannot be reached reads the
-    mail at its next turn, as it always has."""
+    mail at its next turn, as it always has. ``skip`` holds pids
+    never to post to (the sender's own live process)."""
     woken: list[str] = []
     seen: set = set()
+    skip_pids = {int(p) for p in skip if p}
     for s in sessions:
         get = s.get if isinstance(s, dict) else (lambda k, s=s: getattr(
             s, k, None))
         if get("host") != here:
             continue
         pid, started = get("client_pid"), get("client_started")
-        if not pid or (pid, started) in seen:
+        if not pid or (pid, started) in seen or int(pid) in skip_pids:
             continue
         seen.add((pid, started))
         rec = lookup(pid, started)
         if rec and post_fn(rec["socket"], rec.get("token", ""),
-                           f"{text}\n{NOT_THE_USER}"):
+                           f"{text}\n{notice}"):
             woken.append(f"{get('alias')}@{here}")
     return woken

@@ -338,6 +338,9 @@
       "registry_days": 30,
       "archive_cap_bytes": 10737418240,
       "stop_nudge": true,
+      "wake": true,
+      "wake_interval_seconds": 5,
+      "wake_window_seconds": 3600,
       "cloud_relay": {
         "enabled": true,
         "root": "",
